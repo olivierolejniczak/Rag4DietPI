@@ -741,9 +741,27 @@ the defaults it ships with are:
 | Safe search | `0` (off) | No result filtering. |
 | Rate limiter | off | Fine because it's local and only *you* query it. |
 | Port | `8085` (host) → `8080` (container) | Reachable at `http://localhost:8085`. |
+| Image | `searxng/searxng:2026.12.1-21ec6283b` | Pinned, see *Container image versions* below. |
 
 All of this lives in `setup-rag-core.sh` and is written once to
 `settings.yml`; you never have to configure a search provider by hand.
+
+### Container image versions
+
+Both Docker images are pinned in `setup-rag-core.sh`, never `:latest`, so
+re-running the setup can't silently upgrade them:
+
+| Container | Pinned image | Override |
+|-----------|--------------|----------|
+| Qdrant | `qdrant/qdrant:v1.20.3` | `QDRANT_IMAGE=qdrant/qdrant:vX.Y.Z` |
+| SearXNG | `searxng/searxng:2026.12.1-21ec6283b` | `SEARXNG_IMAGE=searxng/searxng:<tag>` |
+
+To upgrade, run `./backup.sh` (for Qdrant), then
+`sudo QDRANT_IMAGE=qdrant/qdrant:vX.Y.Z bash setup-rag-core.sh`. If a container
+already exists with another image, the script only prints a warning: remove it
+with `docker rm -f qdrant` (or `searxng`) and re-run. The data directories under
+`/mnt/dietpi_userdata/` are kept. Upgrade Qdrant one minor version at a time
+and never downgrade it over existing data.
 
 ## Scripts Reference
 
