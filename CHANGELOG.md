@@ -8,6 +8,14 @@ This project evolved through multiple development iterations, consolidating into
 
 ## Unreleased
 
+### Pinned container images
+
+- `setup-rag-core.sh` now pins `qdrant/qdrant:v1.20.3` and
+  `searxng/searxng:2026.12.1-21ec6283b` instead of `:latest` (same images
+  `:latest` served on 2026-12-03). Override with `QDRANT_IMAGE` / `SEARXNG_IMAGE`.
+- Re-running the script warns when an existing container runs a different
+  image than the pin; it never recreates containers on its own.
+
 ### LLM Backend: Ollama → llama-swap + llama.cpp
 
 - **New `setup-rag-llm-backend.sh`**: installs [llama-swap](https://github.com/mostlygeek/llama-swap)
