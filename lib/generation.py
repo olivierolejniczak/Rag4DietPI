@@ -1,0 +1,176 @@
+"""Answer generation with optional citations and grounding"""
+import os
+import re
+from datetime import date
+from llm_helper import llm_generate
+
+def generate_answer(query, chunks, memory_context="", config=None):
+    """Generate answer from retrieved chunks.
+    
+    cache: Prioritize web chunks and use relaxed prompt when web results present.
+    """
+    if config is None:
+        config = {}
+    
+    max_context = config.get("max_context_chars", 5000)
+    max_tokens = config.get("num_predict", 500)
+    citations_enabled = config.get("citations", False)
+
+    # Answer language (default French). Set ANSWER_LANG=en for English, etc.
+    lang_names = {"fr": "French", "en": "English", "es": "Spanish", "de": "German", "it": "Italian"}
+    answer_lang = config.get("answer_lang") or os.environ.get("ANSWER_LANG", "fr")
+    lang_instruction = f" Answer in {lang_names.get(answer_lang, answer_lang)}."
+
+    # cache: Separate web and RAG chunks, prioritize web when CRAG triggered
+    web_chunks = [c for c in chunks if isinstance(c, dict) and c.get("chunk_type") == "web"]
+    rag_chunks = [c for c in chunks if not (isinstance(c, dict) and c.get("chunk_type") == "web")]
+    
+    # Reorder: web first (more relevant when CRAG triggered), then RAG
+    ordered_chunks = web_chunks + rag_chunks
+    
+    # Build context from chunks
+    context_parts = []
+    sources = []  # citations: (number, human-readable label) for the footer
+    total_chars = 0
+
+    # Multiple top-level document folders can be merged into one answer (the
+    # no-source fan-out path in hybrid_search_all_collections tags each chunk
+    # with its origin "collection"). Only show that folder in the citation
+    # when more than one is actually present, so the common single-source
+    # case stays uncluttered.
+    distinct_collections = {
+        c.get("collection") for c in ordered_chunks
+        if isinstance(c, dict) and c.get("collection")
+    }
+    show_collection = len(distinct_collections) > 1
+
+    for i, chunk in enumerate(ordered_chunks):
+        text = chunk.get("text", "") if isinstance(chunk, dict) else str(chunk)
+        filename = chunk.get("filename", "unknown") if isinstance(chunk, dict) else "unknown"
+
+        if total_chars + len(text) > max_context:
+            break
+
+        if citations_enabled:
+            context_parts.append(f"[{i+1}] ({filename}): {text}")
+            # citations: build the reference detail shown to the user. Prefer a
+            # real source URL; the placeholder "web" (used by stored crawled
+            # chunks) is uninformative, so fall back to the filename/title.
+            src = (chunk.get("source") or chunk.get("url") or "") if isinstance(chunk, dict) else ""
+            if src and src != "web":
+                label = src
+            else:
+                label = filename or "web"
+            if show_collection:
+                collection = chunk.get("collection") if isinstance(chunk, dict) else None
+                if collection:
+                    label = f"{label} [{collection}]"
+            sources.append((i + 1, label))
+        else:
+            context_parts.append(text)
+
+        total_chars += len(text)
+
+    context = "\n\n".join(context_parts)
+
+    # Ground "currently"/"actuellement" style questions: without today's date the
+    # model can't tell an expired record from one that hasn't taken effect yet,
+    # and tends to just answer with whichever chunk ranked highest.
+    today_str = date.today().strftime("%Y-%m-%d")
+    date_instruction = (
+        f" Today's date is {today_str}. If the context contains start/end or "
+        "effective dates, use them to determine what is currently true as of "
+        "today's date rather than just the most recent document."
+    )
+
+    # cache: Use relaxed prompt when web results are present (CRAG triggered)
+    # Small models are too cautious with strict prompts
+    if web_chunks:
+        prompt = f"""Answer the question using the information provided below.
+
+Information:
+{context}
+
+Question: {query}
+
+Provide a concise, factual answer based on the information above.{date_instruction}{lang_instruction}"""
+    else:
+        # Standard RAG prompt (slightly relaxed from original)
+        prompt = f"""Answer the question using the document context provided below.
+
+Question: {query}
+
+Document context:
+{context}
+
+Provide a concise answer based on the context. If the context doesn't contain relevant information, say so briefly.{date_instruction}{lang_instruction}"""
+
+    if citations_enabled:
+        prompt += "\nCite sources using [1], [2], etc."
+
+    answer = llm_generate(prompt, max_tokens)
+
+    # citations: append the reference list so [1], [2] map to real sources
+    if citations_enabled and answer and sources:
+        footer = "\n".join(f"[{num}] {label}" for num, label in sources)
+        answer = f"{answer}\n\nSources:\n{footer}"
+
+    return answer
+
+def verify_grounding(answer, chunks, threshold=0.5):
+    """Verify answer is grounded in chunks."""
+    if not answer or not chunks:
+        return 0.0, []
+    
+    answer_sentences = re.split(r'[.!?]+', answer)
+    answer_sentences = [s.strip() for s in answer_sentences if len(s.strip()) > 10]
+    
+    if not answer_sentences:
+        return 1.0, []  # Short answer, assume grounded
+    
+    chunk_text = " ".join(
+        chunk.get("text", "") if isinstance(chunk, dict) else str(chunk)
+        for chunk in chunks
+    ).lower()
+    
+    grounded_count = 0
+    ungrounded = []
+    
+    for sentence in answer_sentences:
+        sentence_words = set(sentence.lower().split())
+        chunk_words = set(chunk_text.split())
+        
+        overlap = len(sentence_words & chunk_words) / max(len(sentence_words), 1)
+        
+        if overlap >= 0.5:
+            grounded_count += 1
+        else:
+            ungrounded.append(sentence)
+    
+    score = grounded_count / len(answer_sentences)
+    return score, ungrounded
+
+# adaptive: generic "no answer found" detector, used to force escalation when
+# the gate score rated the chunks relevant but the LLM still couldn't answer
+# (e.g. topically-correct chunk, missing fact). Bilingual FR/EN since answers
+# are generated in either language.
+_NON_ANSWER_PATTERNS = [
+    "je ne trouve pas", "je n'ai pas trouv", "aucune information",
+    "aucune mention", "aucun renseignement", "ne mentionne pas",
+    "pas d'information", "pas de renseignement", "pas de mention",
+    "pas mention", "je ne dispose pas", "n'est pas mentionn",
+    "ne fournit pas", "ne précise pas", "ne precise pas",
+    "ne spécifie pas", "ne specifie pas", "n'indique pas",
+    "sans information", "sans renseignement", "il n'y a pas de",
+    "no information", "does not mention", "doesn't mention",
+    "not mentioned", "i cannot find", "i can't find", "i don't know",
+    "unable to find", "no mention of", "does not specify",
+    "does not provide", "does not indicate",
+]
+
+def is_non_answer(answer):
+    """True if the answer looks like a refusal / "not found in context" reply."""
+    if not answer:
+        return True
+    lowered = answer.lower()
+    return any(p in lowered for p in _NON_ANSWER_PATTERNS)
