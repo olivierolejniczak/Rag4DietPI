@@ -1,0 +1,369 @@
+"""Native Qdrant hybrid search with dense + sparse vectors
+
+Feature: SPARSE_EMBED_ENABLED
+Introduced: hybrid
+Lifecycle: ACTIVE
+
+Uses Qdrant's native prefetch + FusionQuery(RRF) for hybrid search.
+Falls back to legacy Python RRF when sparse vectors unavailable.
+"""
+import os
+import sys
+import re
+import requests
+
+# Ensure lib directory is in path for relative imports
+_lib_dir = os.path.dirname(os.path.abspath(__file__))
+if _lib_dir not in sys.path:
+    sys.path.insert(0, _lib_dir)
+
+def _get_hybrid_config():
+    """Get hybrid search configuration"""
+    return {
+        "host": os.environ.get("QDRANT_HOST", "http://localhost:6333"),
+        "collection": os.environ.get("COLLECTION_NAME", "documents"),
+        "dense_name": os.environ.get("DENSE_VECTOR_NAME", "dense"),
+        "sparse_name": os.environ.get("SPARSE_VECTOR_NAME", "sparse"),
+        "sparse_enabled": os.environ.get("SPARSE_EMBED_ENABLED", "true").lower() == "true",
+        "hybrid_mode": os.environ.get("HYBRID_SEARCH_MODE", "native"),
+        "rrf_k": int(os.environ.get("HYBRID_RRF_K", "60")),
+    }
+
+def _get_dense_embedding(text):
+    """Get dense embedding using FastEmbed"""
+    try:
+        from embedding_helper import get_embedding, is_fastembed_available
+        if is_fastembed_available():
+            return get_embedding(text[:8000])
+    except ImportError:
+        pass
+    
+    # Fallback to Ollama
+    try:
+        _api = os.environ.get("LLM_API_BASE", "http://127.0.0.1:11434/v1").rstrip("/")
+        resp = requests.post(
+            f"{_api}/embeddings",
+            json={
+                "model": os.environ.get("LLM_EMBED_MODEL", "rag-embed"),
+                "input": text[:2000]
+            },
+            timeout=int(os.environ.get("EMBEDDING_TIMEOUT", "60"))
+        )
+        if resp.status_code == 200:
+            _d = resp.json().get("data", [])
+            if _d:
+                return _d[0].get("embedding", [])
+    except Exception:
+        pass
+    return []
+
+def _get_sparse_embedding(text):
+    """Get sparse embedding using FastEmbed SparseTextEmbedding"""
+    try:
+        from sparse_embedding_helper import get_sparse_embedding, is_sparse_embed_available
+        if is_sparse_embed_available():
+            return get_sparse_embedding(text[:8000])
+    except ImportError:
+        pass
+    return None
+
+def _is_client_available():
+    """Check if QdrantClient is available"""
+    try:
+        from qdrant_client import QdrantClient
+        return True
+    except ImportError:
+        return False
+
+def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
+    """Native Qdrant hybrid search using QdrantClient with prefetch + RRF"""
+    config = _get_hybrid_config()
+    collection_name = collection or config["collection"]
+    debug = os.environ.get("DEBUG", "false").lower() == "true"
+    
+    try:
+        from qdrant_client import QdrantClient, models
+        
+        # Get embeddings
+        if hyde_embedding is not None:
+            dense_vector = hyde_embedding
+        else:
+            dense_vector = _get_dense_embedding(query)
+        
+        if not dense_vector:
+            if debug:
+                print("  [HYBRID] No dense embedding generated")
+            return []
+        
+        sparse_vector = _get_sparse_embedding(query)
+        
+        # Reuse the pooled gRPC client instead of opening a new channel on every
+        # query -- multipass fires several searches per request.
+        from qdrant_client_helper import get_client
+        client, _mode = get_client()
+        if client is None:
+            # Pool disabled/unavailable -- fall back to a direct connection.
+            host = config["host"].replace("http://", "").replace("https://", "")
+            if ":" in host:
+                host = host.split(":")[0]
+            client = QdrantClient(
+                host=host,
+                grpc_port=int(os.environ.get("QDRANT_GRPC_PORT", "6334")),
+                prefer_grpc=True,
+                timeout=30,
+            )
+
+        # Build prefetch queries
+        prefetch = [
+            models.Prefetch(
+                query=dense_vector,
+                using=config["dense_name"],
+                limit=top_k * 2,
+            ),
+        ]
+        
+        if sparse_vector:
+            prefetch.append(
+                models.Prefetch(
+                    query=models.SparseVector(
+                        indices=sparse_vector["indices"],
+                        values=sparse_vector["values"],
+                    ),
+                    using=config["sparse_name"],
+                    limit=top_k * 2,
+                )
+            )
+            if debug:
+                print(f"  [HYBRID] Using native RRF with dense + sparse")
+        else:
+            if debug:
+                print(f"  [HYBRID] Sparse unavailable, dense-only search")
+        
+        # Execute hybrid query with RRF fusion
+        results = client.query_points(
+            collection_name=collection_name,
+            prefetch=prefetch,
+            query=models.FusionQuery(fusion=models.Fusion.RRF),
+            limit=top_k,
+            with_payload=True,
+        )
+        
+        # Format results
+        formatted = []
+        for point in results.points:
+            payload = point.payload or {}
+            text = payload.get("text", "")
+            if text:
+                formatted.append({
+                    "id": point.id,
+                    "rrf_score": point.score,
+                    "text": text,
+                    "source": payload.get("source", ""),
+                    "filename": payload.get("filename", "unknown"),
+                    "section": payload.get("section", ""),
+                    "chunk_type": payload.get("chunk_type", "chunk"),
+                    "page_number": payload.get("page_number"),
+                    "parser": payload.get("parser", "unknown"),
+                    "sparse_model": payload.get("sparse_model", ""),
+                })
+        
+        if debug:
+            print(f"  [HYBRID] Got {len(formatted)} results from native RRF")
+        
+        return formatted
+        
+    except Exception as e:
+        if debug:
+            print(f"  [HYBRID] Client error: {e}")
+        return None
+
+def _hybrid_search_http(query, top_k=5, hyde_embedding=None, collection=None):
+    """Native Qdrant hybrid search using HTTP API with prefetch + RRF"""
+    config = _get_hybrid_config()
+    collection_name = collection or config["collection"]
+    debug = os.environ.get("DEBUG", "false").lower() == "true"
+    
+    # Get embeddings
+    if hyde_embedding is not None:
+        dense_vector = hyde_embedding
+    else:
+        dense_vector = _get_dense_embedding(query)
+    
+    if not dense_vector:
+        if debug:
+            print("  [HYBRID] No dense embedding generated")
+        return []
+    
+    sparse_vector = _get_sparse_embedding(query)
+    
+    # Build prefetch queries
+    prefetch = [
+        {
+            "query": dense_vector,
+            "using": config["dense_name"],
+            "limit": top_k * 2,
+        },
+    ]
+    
+    if sparse_vector:
+        prefetch.append({
+            "query": {
+                "indices": sparse_vector["indices"],
+                "values": sparse_vector["values"],
+            },
+            "using": config["sparse_name"],
+            "limit": top_k * 2,
+        })
+        if debug:
+            print(f"  [HYBRID] Using native HTTP RRF with dense + sparse")
+    else:
+        if debug:
+            print(f"  [HYBRID] Sparse unavailable, dense-only search")
+    
+    try:
+        url = f"{config['host']}/collections/{collection_name}/points/query"
+        resp = requests.post(
+            url,
+            json={
+                "prefetch": prefetch,
+                "query": {"fusion": "rrf"},
+                "limit": top_k,
+                "with_payload": True,
+            },
+            timeout=30,
+        )
+        
+        if resp.status_code != 200:
+            if debug:
+                print(f"  [HYBRID] HTTP error: {resp.status_code}")
+            return None
+        
+        data = resp.json()
+        points = data.get("result", {}).get("points", [])
+        
+        # Format results
+        formatted = []
+        for point in points:
+            payload = point.get("payload", {})
+            text = payload.get("text", "")
+            if text:
+                formatted.append({
+                    "id": point.get("id"),
+                    "rrf_score": point.get("score", 0),
+                    "text": text,
+                    "source": payload.get("source", ""),
+                    "filename": payload.get("filename", "unknown"),
+                    "section": payload.get("section", ""),
+                    "chunk_type": payload.get("chunk_type", "chunk"),
+                    "page_number": payload.get("page_number"),
+                    "parser": payload.get("parser", "unknown"),
+                    "sparse_model": payload.get("sparse_model", ""),
+                })
+        
+        if debug:
+            print(f"  [HYBRID] Got {len(formatted)} results from HTTP RRF")
+        
+        return formatted
+        
+    except Exception as e:
+        if debug:
+            print(f"  [HYBRID] HTTP error: {e}")
+        return None
+
+def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=None):
+    """Hybrid search with native Qdrant RRF or legacy fallback
+
+    Args:
+        query: Search query
+        top_k: Number of results
+        alpha: Legacy RRF alpha (ignored in native mode)
+        hyde_embedding: Optional HyDE embedding
+        collection: Optional collection name override (defaults to COLLECTION_NAME)
+
+    Returns:
+        list: Search results with rrf_score, text, metadata
+    """
+    config = _get_hybrid_config()
+    debug = os.environ.get("DEBUG", "false").lower() == "true"
+
+    # Check if native mode is enabled
+    if config["sparse_enabled"] and config["hybrid_mode"] == "native":
+        # Try client first
+        if _is_client_available():
+            results = _hybrid_search_client(query, top_k, hyde_embedding, collection)
+            if results is not None:
+                return results
+
+        # Fallback to HTTP
+        results = _hybrid_search_http(query, top_k, hyde_embedding, collection)
+        if results is not None:
+            return results
+
+        if debug:
+            print("  [HYBRID] Native search failed, falling back to legacy")
+
+    # Legacy fallback
+    from hybrid_search_legacy import hybrid_search as legacy_search
+    return legacy_search(query, top_k, alpha, hyde_embedding, collection)
+
+def hybrid_search_all_collections(query, top_k=5, alpha=0.5, hyde_embedding=None, base_collection=None):
+    """Fan out hybrid search across every collection for this dataset (one per
+    top-level documents folder), merge results, and keep only the top_k best
+    by rrf_score. Used for the "no --source given" first-level query tier.
+
+    Args:
+        query: Search query
+        top_k: Number of results to keep after merging
+        alpha: Legacy RRF alpha (ignored in native mode)
+        hyde_embedding: Optional HyDE embedding
+        base_collection: Base collection name (defaults to COLLECTION_NAME)
+
+    Returns:
+        list: Merged, best-scoring search results with rrf_score, text, metadata
+    """
+    from collection_utils import list_ingest_collections
+    from qdrant_client_helper import get_client
+
+    config = _get_hybrid_config()
+    base_collection = base_collection or config["collection"]
+    debug = os.environ.get("DEBUG", "false").lower() == "true"
+
+    client, _mode = get_client()
+    collections = list_ingest_collections(client, base_collection) if client else [base_collection]
+
+    if debug:
+        print(f"  [HYBRID] Fanning out across collections: {', '.join(collections)}")
+
+    merged = []
+    for name in collections:
+        try:
+            results = hybrid_search(query, top_k, alpha, hyde_embedding, collection=name)
+        except Exception as e:
+            if debug:
+                print(f"  [HYBRID] Skipping collection {name}: {e}")
+            continue
+        for r in results or []:
+            r["collection"] = name
+        merged.extend(results or [])
+
+    merged.sort(key=lambda r: r.get("rrf_score", 0), reverse=True)
+
+    if debug:
+        print(f"  [HYBRID] Merged {len(merged)} results across {len(collections)} collection(s), keeping top {top_k}")
+
+    return merged[:top_k]
+
+def get_hybrid_mode():
+    """Get current hybrid search mode"""
+    config = _get_hybrid_config()
+    
+    if not config["sparse_enabled"]:
+        return "legacy (sparse disabled)"
+    
+    if config["hybrid_mode"] != "native":
+        return "legacy (mode: " + config["hybrid_mode"] + ")"
+    
+    if _is_client_available():
+        return "native (gRPC)"
+    
+    return "native (HTTP)"

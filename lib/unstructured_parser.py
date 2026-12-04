@@ -1,0 +1,297 @@
+"""Unified document parser using Unstructured.io"""
+
+import os
+import shutil
+import subprocess
+import tempfile
+
+# Suppress OpenCV/OpenGL warnings on headless systems
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+
+import table_structure
+
+def parse_csv_with_headers(file_path, ext=".csv"):
+    """Parse CSV/TSV file, prepending column headers to each row for context
+    
+    This ensures each chunk contains self-describing data like:
+    "Spell ID: 18, Incantation: Expecto Patronum, Spell Name: Patronus Charm..."
+    
+    Args:
+        file_path: Path to CSV/TSV file
+        ext: File extension (.csv or .tsv)
+    
+    Returns:
+        tuple: (text, metadata_dict)
+    """
+    import csv
+    
+    delimiter = "\t" if ext == ".tsv" else ","
+    encodings = ["utf-8", "cp1252", "iso-8859-1", "utf-16", "latin-1"]
+    
+    rows = []
+    headers = []
+    used_encoding = None
+    
+    for enc in encodings:
+        try:
+            with open(file_path, "r", encoding=enc, newline="") as f:
+                # Remove BOM if present
+                content = f.read()
+                if content.startswith("\ufeff"):
+                    content = content[1:]
+                
+                # Parse CSV
+                from io import StringIO
+                reader = csv.reader(StringIO(content), delimiter=delimiter)
+                all_rows = list(reader)
+                
+                if not all_rows:
+                    return "", {"error": "Empty CSV file"}
+                
+                headers = all_rows[0]
+                rows = all_rows[1:]
+                used_encoding = enc
+                break
+        except (UnicodeDecodeError, LookupError):
+            continue
+        except Exception as e:
+            return "", {"error": f"CSV parse error: {str(e)}"}
+    
+    if not headers:
+        return "", {"error": "Could not read CSV headers"}
+    
+    # Build text with headers prepended to each row
+    filename = os.path.basename(file_path)
+    text_parts = []
+    
+    # Add file context header
+    text_parts.append(f"[Data from {filename}]")
+    text_parts.append(f"Columns: {', '.join(headers)}")
+    text_parts.append("")
+    
+    for row in rows:
+        if not any(cell.strip() for cell in row):
+            continue  # Skip empty rows
+        
+        # Format row as "Column1: Value1, Column2: Value2, ..."
+        row_parts = []
+        for i, value in enumerate(row):
+            if i < len(headers) and value.strip():
+                row_parts.append(f"{headers[i]}: {value.strip()}")
+        
+        if row_parts:
+            text_parts.append(" | ".join(row_parts))
+    
+    result_text = "\n".join(text_parts)
+    
+    metadata = {
+        "filename": filename,
+        "parser": "csv_with_headers",
+        "encoding": used_encoding,
+        "element_count": len(rows),
+        "element_types": {"TableRow": len(rows)},
+        "char_count": len(result_text),
+        "columns": headers,
+    }
+    
+    return result_text, metadata
+
+def parse_document(file_path, strategy="auto", ocr_languages="eng+fra"):
+    """Parse any document using Unstructured.io partition()
+    
+    Args:
+        file_path: Path to document
+        strategy: Parsing strategy (auto, fast, hi_res, ocr_only)
+        ocr_languages: OCR language codes
+    
+    Returns:
+        tuple: (text, metadata_dict)
+    """
+    try:
+        from unstructured.partition.auto import partition
+    except ImportError:
+        return "", {"error": "Unstructured.io not installed"}
+    
+    if not os.path.exists(file_path):
+        return "", {"error": f"File not found: {file_path}"}
+    
+    ext = os.path.splitext(file_path)[1].lower()
+    
+    # Special handling for CSV/TSV - prepend headers to each row for context
+    if ext in [".csv", ".tsv"]:
+        return parse_csv_with_headers(file_path, ext)
+    
+    # Handle TXT/MD files with encoding fallback
+    if ext in [".txt", ".md"]:
+        encodings = ["utf-8", "cp1252", "iso-8859-1", "utf-16", "latin-1"]
+        text_content = None
+        used_encoding = None
+        
+        for enc in encodings:
+            try:
+                with open(file_path, "r", encoding=enc) as f:
+                    text_content = f.read()
+                    used_encoding = enc
+                    break
+            except (UnicodeDecodeError, LookupError):
+                continue
+        
+        if text_content is None:
+            # Last resort: read as binary and decode with errors ignored
+            try:
+                with open(file_path, "rb") as f:
+                    text_content = f.read().decode("utf-8", errors="replace")
+                    used_encoding = "utf-8 (with replacements)"
+            except Exception as e:
+                return "", {"error": f"Encoding error: {str(e)}"}
+        
+        # Return directly for plain text files
+        metadata = {
+            "filename": os.path.basename(file_path),
+            "parser": "unstructured",
+            "encoding": used_encoding,
+            "element_count": 1,
+            "element_types": {"Text": 1},
+            "char_count": len(text_content),
+        }
+        return text_content, metadata
+
+    # .odt goes through unstructured -> pypandoc, which resolves the source path with
+    # glob.glob() internally. Paths containing "[...]" (e.g. a "[MAISONS]" folder) get
+    # interpreted as a glob character class, match nothing, and crash with
+    # "'PosixPath' object is not iterable". Convert with soffice first to sidestep pypandoc.
+    partition_path = file_path
+    odt_temp_dir = None
+    if ext == ".odt":
+        odt_temp_dir = tempfile.mkdtemp(prefix="odt_convert_")
+        try:
+            subprocess.run(
+                ["soffice", "--headless", "--convert-to", "docx", "--outdir", odt_temp_dir, file_path],
+                capture_output=True, timeout=60, check=True,
+            )
+            converted = os.path.join(
+                odt_temp_dir, os.path.splitext(os.path.basename(file_path))[0] + ".docx"
+            )
+            if os.path.exists(converted):
+                partition_path = converted
+            else:
+                shutil.rmtree(odt_temp_dir, ignore_errors=True)
+                return "", {"error": "soffice did not produce a .docx from the .odt file", "filename": os.path.basename(file_path)}
+        except Exception as e:
+            shutil.rmtree(odt_temp_dir, ignore_errors=True)
+            return "", {"error": f"soffice odt conversion failed: {e}", "filename": os.path.basename(file_path)}
+
+    try:
+        # tables: guarded hi_res + table-structure-inference pass, only for
+        # PDFs (skip_infer_table_types excludes PDFs from table inference by
+        # default, confirmed via partition()'s actual signature) and only
+        # when the size gate and the fast-vs-hires guard both pass - falls
+        # back to the plain partition() call below otherwise (veille GitHub,
+        # tache 6). Isolated variable: default parsing output is unchanged
+        # when the feature is off.
+        table_structure_mode = None
+        ext_lower = os.path.splitext(partition_path)[1].lower()
+        if (
+            ext_lower == ".pdf"
+            and table_structure.is_enabled()
+            and table_structure.should_apply(partition_path)
+        ):
+            elements, table_structure_mode = table_structure.parse_with_table_structure(
+                partition_path, ocr_languages.split("+") if ocr_languages else None,
+            )
+        else:
+            # Partition document
+            elements = partition(
+                filename=partition_path,
+                strategy=strategy,
+                languages=ocr_languages.split("+") if ocr_languages else None,
+                include_page_breaks=True,
+            )
+
+        # Extract text and metadata
+        text_parts = []
+        metadata = {
+            "filename": os.path.basename(file_path),
+            "parser": "unstructured",
+            "element_count": len(elements),
+            "element_types": {},
+        }
+        if table_structure_mode:
+            metadata["table_structure_mode"] = table_structure_mode
+        
+        # page: current_page was tracked here via PageBreak counting but never
+        # attached to the output text, so page boundaries were silently lost
+        # before chunking ever saw them (veille GitHub, tache 4). Gated behind
+        # PAGE_ALIGNED_CHUNKING_ENABLED so default parsing output is
+        # byte-for-byte unchanged when the feature is off (isolated variable).
+        page_aligned = os.environ.get("PAGE_ALIGNED_CHUNKING_ENABLED", "false").lower() == "true"
+        current_page = 1
+        last_marked_page = None
+        for element in elements:
+            # Track element types
+            elem_type = type(element).__name__
+            metadata["element_types"][elem_type] = metadata["element_types"].get(elem_type, 0) + 1
+
+            # Handle page breaks
+            if elem_type == "PageBreak":
+                current_page += 1
+                continue
+
+            # Get text content (element.__str__ returns self.text directly, which
+            # can be None for some OCR'd elements and crashes str(element))
+            text = getattr(element, "text", None) or ""
+            if not text.strip():
+                continue
+
+            if page_aligned:
+                # element.metadata.page_number is more reliable than the
+                # PageBreak counter above (works even when a parser doesn't
+                # emit PageBreak elements) - fall back to the counter only
+                # when it's missing.
+                page_number = getattr(getattr(element, "metadata", None), "page_number", None) or current_page
+                if page_number != last_marked_page:
+                    text_parts.append(f"\n\x0c[PAGE:{page_number}]\x0c\n")
+                    last_marked_page = page_number
+
+            # Format based on element type
+            if elem_type == "Title":
+                text_parts.append(f"\n## {text}\n")
+            elif elem_type == "Header":
+                text_parts.append(f"\n### {text}\n")
+            elif elem_type == "Table":
+                # tache 6: text_as_html (only populated when table structure
+                # inference ran) is flattened into pipe-delimited rows,
+                # which stays readable/citable - the raw .text for a Table
+                # element concatenates every cell with no row/column
+                # boundary (e.g. "Numero de 221 Date d'etablissement
+                # 05/09/2022" with no way to tell which value goes where).
+                html = getattr(getattr(element, "metadata", None), "text_as_html", None)
+                table_text = table_structure.html_table_to_text(html) if html else text
+                text_parts.append(f"\n[Table]\n{table_text}\n")
+            elif elem_type == "Image":
+                text_parts.append(f"\n[Image: {text}]\n")
+            elif elem_type == "ListItem":
+                text_parts.append(f"  - {text}")
+            else:
+                text_parts.append(text)
+        
+        result_text = "\n".join(text_parts)
+        metadata["char_count"] = len(result_text)
+        
+        return result_text, metadata
+
+    except Exception as e:
+        return "", {"error": str(e), "filename": os.path.basename(file_path)}
+    finally:
+        if odt_temp_dir:
+            shutil.rmtree(odt_temp_dir, ignore_errors=True)
+
+def get_supported_extensions():
+    """Return list of supported file extensions"""
+    return [
+        ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+        ".html", ".htm", ".txt", ".md", ".csv", ".tsv", ".json",
+        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff",
+        ".eml", ".msg", ".rtf", ".odt", ".ods", ".odp",
+    ]
