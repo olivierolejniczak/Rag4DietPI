@@ -43,6 +43,8 @@ QDRANT_CONTAINER_NAME="qdrant"
 QDRANT_PORT=6333
 QDRANT_GRPC_PORT=6334
 QDRANT_DATA_DIR="/mnt/dietpi_userdata/qdrant"
+# ponytail: pinned not :latest — silent Qdrant upgrade can change on-disk format; bump after backup
+QDRANT_IMAGE="${QDRANT_IMAGE:-qdrant/qdrant:v1.20.3}"
 
 # Ollama settings
 OLLAMA_HOST="http://localhost:11434"
@@ -51,6 +53,17 @@ OLLAMA_HOST="http://localhost:11434"
 SEARXNG_CONTAINER_NAME="searxng"
 SEARXNG_PORT=8085
 SEARXNG_DATA_DIR="/mnt/dietpi_userdata/searxng"
+# ponytail: SearXNG tags are rolling date+commit, no semver; bump when engines break
+SEARXNG_IMAGE="${SEARXNG_IMAGE:-searxng/searxng:2026.12.1-21ec6283b}"
+
+warn_image_drift() {
+    local name="$1" want="$2" have
+    have="$(docker inspect -f '{{.Config.Image}}' "$name" 2>/dev/null || true)"
+    if [ -n "$have" ] && [ "$have" != "$want" ]; then
+        log_warn "Container '$name' runs '$have', pinned is '$want'."
+        log_warn "  To switch: back up, then docker rm -f $name && re-run this script."
+    fi
+}
 
 echo "============================================"
 echo " RAG System - Core Setup"
@@ -245,6 +258,7 @@ mkdir -p "$QDRANT_DATA_DIR"
 chmod 777 "$QDRANT_DATA_DIR"
 
 if docker ps -a --format '{{.Names}}' | grep -q "^${QDRANT_CONTAINER_NAME}$"; then
+    warn_image_drift "$QDRANT_CONTAINER_NAME" "$QDRANT_IMAGE"
     if docker ps --format '{{.Names}}' | grep -q "^${QDRANT_CONTAINER_NAME}$"; then
         log_ok "Qdrant container already running"
     else
@@ -276,7 +290,7 @@ else
         -p ${QDRANT_GRPC_PORT}:6334 \
         -v "${QDRANT_DATA_DIR}:/qdrant/storage" \
         $QDRANT_ENV_OPTS \
-        qdrant/qdrant:latest
+        "$QDRANT_IMAGE"
     
     log_info "Waiting for Qdrant to start..."
     sleep 10
@@ -366,6 +380,7 @@ fi
 
 # Start SearXNG container
 if docker ps -a --format '{{.Names}}' | grep -q "^${SEARXNG_CONTAINER_NAME}$"; then
+    warn_image_drift "$SEARXNG_CONTAINER_NAME" "$SEARXNG_IMAGE"
     if docker ps --format '{{.Names}}' | grep -q "^${SEARXNG_CONTAINER_NAME}$"; then
         log_ok "SearXNG container already running"
     else
@@ -381,7 +396,7 @@ else
         -p ${SEARXNG_PORT}:8080 \
         -v "${SEARXNG_DATA_DIR}:/etc/searxng" \
         -e SEARXNG_BASE_URL="http://localhost:${SEARXNG_PORT}/" \
-        searxng/searxng:latest
+        "$SEARXNG_IMAGE"
     
     log_info "Waiting for SearXNG to start..."
     sleep 10

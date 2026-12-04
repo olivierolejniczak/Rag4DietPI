@@ -40,12 +40,37 @@ is created and dropped automatically (`--keep-collection` to retain it).
 ./run-beir.sh --dataset nfcorpus                # small, ~3.6k docs — fast
 ./run-beir.sh --dataset fiqa --max-corpus 20000 --methods hybrid,hybrid_rerank
 ./run-beir.sh --dataset scifact --json-out benchmark/scifact.json
+./run-beir.sh --dataset multihop-rag            # multi-hop queries (~609 news articles)
 ```
 
 Good CPU-friendly starters (small corpora): `nfcorpus` (~3.6k docs),
 `scifact` (~5.2k), `arguana` (~8.7k). `fiqa` (~57k) and `trec-covid` (~171k)
 are large — cap with `--max-corpus` for a smoke test (judged docs are always
 kept so metrics stay valid).
+
+### MultiHop-RAG
+
+`--dataset multihop-rag` uses the [MultiHop-RAG](https://github.com/yixuantt/MultiHop-RAG)
+dataset (Yixuan Tang, 2024). It tests multi-hop retrieval: each question requires
+passages from two or more articles to answer. The corpus is ~609 recent news
+articles; queries are ~2,556 questions with evidence lists.
+
+Standard BEIR datasets test single-passage lookup. MultiHop-RAG reveals a
+different weakness: whether hybrid search surfaces *all* the relevant passages
+for a question, not just the most obvious one. Use it to measure whether a
+retrieval change helps or hurts on multi-evidence queries before it goes to
+production.
+
+```bash
+# Smoke test (fast — corpus is small enough to run in full)
+./run-beir.sh --dataset multihop-rag --max-queries 200
+
+# Full run + save results
+./run-beir.sh --dataset multihop-rag --json-out benchmark/multihop-rag.json
+```
+
+The dataset is downloaded once from GitHub and cached as standard BEIR files
+under `benchmark/datasets/multihop-rag/`. Subsequent runs skip the download.
 
 ### Throughput on a CPU box (plan accordingly)
 

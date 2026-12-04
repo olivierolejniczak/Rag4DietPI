@@ -57,6 +57,9 @@ BEIR_URL = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{
 DENSE_NAME = os.environ.get("DENSE_VECTOR_NAME", "dense")
 SPARSE_NAME = os.environ.get("SPARSE_VECTOR_NAME", "sparse")
 
+MULTIHOP_RAG_CORPUS_URL = "https://huggingface.co/datasets/yixuantt/MultiHopRAG/resolve/refs%2Fconvert%2Fparquet/corpus/train/0000.parquet"
+MULTIHOP_RAG_QUERIES_URL = "https://huggingface.co/datasets/yixuantt/MultiHopRAG/resolve/refs%2Fconvert%2Fparquet/MultiHopRAG/train/0000.parquet"
+
 
 # ----------------------------------------------------------------------------
 # Dataset loading (public BEIR zip -> corpus/queries/qrels)
@@ -76,6 +79,60 @@ def download_dataset(name, datasets_dir):
         zf.extractall(datasets_dir)
     if not os.path.exists(os.path.join(ds_dir, "corpus.jsonl")):
         raise RuntimeError(f"unexpected archive layout for {name}")
+    return ds_dir
+
+
+def download_multihop_rag(datasets_dir):
+    """Download MultiHop-RAG from HuggingFace parquet and convert to BEIR dir layout.
+
+    Dataset: https://huggingface.co/datasets/yixuantt/MultiHopRAG
+    Requires pyarrow (already a fastembed/qdrant-client transitive dep).
+    Converts once and caches; subsequent runs skip the download.
+    """
+    ds_dir = os.path.join(datasets_dir, "multihop-rag")
+    if os.path.isdir(ds_dir) and os.path.exists(os.path.join(ds_dir, "corpus.jsonl")):
+        return ds_dir
+    os.makedirs(os.path.join(ds_dir, "qrels"), exist_ok=True)
+
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        raise RuntimeError("pyarrow required for MultiHop-RAG download: pip3 install pyarrow")
+
+    def _fetch_parquet(url):
+        print(f"[MultiHop-RAG] downloading {url}")
+        resp = requests.get(url, timeout=300, stream=True)
+        resp.raise_for_status()
+        buf = io.BytesIO(resp.content)
+        return pq.read_table(buf).to_pylist()
+
+    corpus_rows = _fetch_parquet(MULTIHOP_RAG_CORPUS_URL)
+    query_rows = _fetch_parquet(MULTIHOP_RAG_QUERIES_URL)
+
+    # corpus uses url as the natural key (no id field in the dataset)
+    with open(os.path.join(ds_dir, "corpus.jsonl"), "w", encoding="utf-8") as fh:
+        for p in corpus_rows:
+            fh.write(json.dumps({
+                "_id": p["url"],
+                "title": p.get("title", "") or "",
+                "text": p.get("body", "") or "",
+            }) + "\n")
+
+    # queries use row index as id (no query_id field); evidence_list items have url keys
+    with open(os.path.join(ds_dir, "queries.jsonl"), "w", encoding="utf-8") as qf, \
+         open(os.path.join(ds_dir, "qrels", "test.tsv"), "w", encoding="utf-8") as rf:
+        rf.write("query-id\tcorpus-id\tscore\n")
+        for idx, item in enumerate(query_rows):
+            qid = str(idx)
+            qf.write(json.dumps({"_id": qid, "text": item["query"]}) + "\n")
+            evidence = item.get("evidence_list", []) or []
+            if isinstance(evidence, str):
+                evidence = json.loads(evidence)
+            for ev in evidence:
+                rf.write(f"{qid}\t{ev['url']}\t1\n")
+
+    print(f"[MultiHop-RAG] wrote BEIR layout to {ds_dir} "
+          f"({len(corpus_rows)} passages, {len(query_rows)} queries)")
     return ds_dir
 
 
@@ -261,7 +318,10 @@ def main():
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
     collection = f"beir_{args.dataset}".replace("-", "_")
 
-    ds_dir = download_dataset(args.dataset, args.datasets_dir)
+    if args.dataset == "multihop-rag":
+        ds_dir = download_multihop_rag(args.datasets_dir)
+    else:
+        ds_dir = download_dataset(args.dataset, args.datasets_dir)
     corpus = load_corpus(ds_dir)
     queries = load_queries(ds_dir)
     qrels = load_qrels(ds_dir, args.split)
