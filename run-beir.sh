@@ -11,6 +11,7 @@
 #   ./run-beir.sh                              # scifact, all three methods
 #   ./run-beir.sh --dataset nfcorpus
 #   ./run-beir.sh --dataset fiqa --max-corpus 20000 --methods hybrid,hybrid_rerank
+#   ./run-beir.sh --dataset multihop-rag       # multi-hop retrieval benchmark
 
 cd "$(dirname "$0")"
 set -a; source ./config.env 2>/dev/null || true; set +a
