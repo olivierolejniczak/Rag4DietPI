@@ -15,6 +15,8 @@ def run(retriever, corpus, queries, config, repo_dir=".", warmup=1, k=50, doc_of
     """corpus: {passage_id: text}. doc_of maps a passage id to the judged document id (default: same).
     Passages are fetched at 2*k so that k distinct documents usually remain after mapping."""
     timer = StageTimer()
+    if hasattr(retriever, "timer"):
+        retriever.timer = timer
     if index and hasattr(retriever, "upsert_many"):
         retriever.upsert_many(list(corpus.items()), timer)
     elif index:
@@ -103,7 +105,13 @@ def main(argv=None):
         retriever = MemoryBM25()
         config |= {"retriever": "memory-bm25 (stand-in)"}
     config["indexed_in_run"] = index
-    result = run(retriever, corpus, queries, config, repo, doc_of=doc_of, index=index)
+    from .resources import DATA_DIR, ResourceMonitor, container_pid, load_sheet
+    with ResourceMonitor(DATA_DIR, container_pid("rah-qdrant")) as monitor:
+        result = run(retriever, corpus, queries, config, repo, doc_of=doc_of, index=index)
+    result["resources"] = monitor.summary
+    if args.dataset:
+        langs = {"miracl-fr": {"fr": 1.0}, "miracl-en": {"en": 1.0}, "multihop-rag": {"en": 1.0}}[args.dataset]
+        result["load_sheet"] = load_sheet(args.dataset, docs, corpus, langs)
     if not args.dataset:
         result["lifecycle_problems"] = lifecycle_check(retriever, synthetic.CORPUS,
                                                        synthetic.DELETED, synthetic.MODIFIED)

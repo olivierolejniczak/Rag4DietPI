@@ -17,9 +17,9 @@ import sys
 
 import requests
 
-from .baseline import LIB_DIR, REPO_DIR
+from .baseline import LIB_DIR
+from .resources import DATA_DIR
 
-DATA_DIR = os.environ.get("RAH_DATA_DIR", os.path.join(os.path.dirname(REPO_DIR), "rag-at-home-data"))
 HF = "https://huggingface.co/datasets"
 MIRACL_REV = "5be20db9509754dadad47689368639fcec739c00"
 MIRACL_CORPUS_REV = "d921ec7e349ce0d28daf30b2da9da5ee698bef0d"

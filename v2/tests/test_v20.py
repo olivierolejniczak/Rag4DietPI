@@ -107,6 +107,19 @@ class DatasetsTest(unittest.TestCase):
         self.assertEqual(datasets.doc_of("123#4::7"), "123#4")
 
 
+class ResourcesTest(unittest.TestCase):
+    def test_rss_includes_children(self):
+        import os, subprocess
+        from ragathome.resources import _rss_kib
+        alone = _rss_kib(os.getpid())
+        child = subprocess.Popen(["sleep", "5"])
+        try:
+            import time; time.sleep(0.2)
+            self.assertGreater(_rss_kib(os.getpid()), alone)
+        finally:
+            child.kill(); child.wait()
+
+
 class BaselineGuardTest(unittest.TestCase):
     def test_rejects_unprefixed_collection(self):
         from ragathome.baseline import QdrantBaseline

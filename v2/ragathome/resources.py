@@ -7,6 +7,8 @@ import threading
 
 from .timing import percentile
 
+DATA_DIR = os.environ.get("RAH_DATA_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "rag-at-home-data"))
+
 
 def _meminfo():
     with open("/proc/meminfo", encoding="utf-8") as f:
@@ -14,11 +16,15 @@ def _meminfo():
 
 
 def _rss_kib(pid):
+    """RSS of pid and its descendants (a container's pid is often an entrypoint shell)."""
     try:
         with open(f"/proc/{pid}/status", encoding="utf-8") as f:
-            return next(int(l.split()[1]) for l in f if l.startswith("VmRSS:"))
+            rss = next(int(l.split()[1]) for l in f if l.startswith("VmRSS:"))
+        with open(f"/proc/{pid}/task/{pid}/children", encoding="utf-8") as f:
+            children = f.read().split()
     except (OSError, StopIteration):
         return None
+    return rss + sum(_rss_kib(int(c)) or 0 for c in children)
 
 
 def _du_bytes(path):

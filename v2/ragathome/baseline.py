@@ -5,6 +5,7 @@ separate V2 Qdrant (127.0.0.1:6433, collections prefixed rah_). The silent fallb
 lib/hybrid_search.hybrid_search (HTTP, legacy, dense-only) are bypassed on purpose: a
 benchmark must fail loudly rather than measure a degraded path.
 """
+from contextlib import nullcontext
 import os
 import sys
 import uuid
@@ -120,8 +121,15 @@ class QdrantBaseline:
         self._client().delete(self.collection, wait=True, points_selector=models.FilterSelector(
             filter=models.Filter(must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id))])))
 
+    timer = None  # set by the harness to split query-side stages
+
     def search(self, query, k):
-        results = self._search._hybrid_search_client(query, top_k=k, collection=self.collection)
+        # Dense query vector computed here only to time it apart; lib/ uses it as is (same vector, same path).
+        timer = self.timer
+        with timer.stage("query_embed_dense") if timer else nullcontext():
+            dense = self._search._get_dense_embedding(query)
+        with timer.stage("query_sparse_embed+qdrant_rrf") if timer else nullcontext():
+            results = self._search._hybrid_search_client(query, top_k=k, hyde_embedding=dense, collection=self.collection)
         if results is None:
             raise RuntimeError("native hybrid search failed")
         return [r["source"] for r in results]
