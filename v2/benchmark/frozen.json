@@ -1,0 +1,84 @@
+{
+  "miracl-en": {
+    "docs_jsonl_sha256": "6df7da801db8a5590399cc825ccd7492355385b1240d58e7172053f519cea03e",
+    "meta": {
+      "corpus_passages_scanned": 32893221,
+      "corpus_revision": "d921ec7e349ce0d28daf30b2da9da5ee698bef0d",
+      "dataset": "miracl-en",
+      "distractors": 100000,
+      "judged_documents": 7921,
+      "judged_missing": 0,
+      "licence": "apache-2.0 (Hugging Face card); passage text from Wikipedia",
+      "queries": 799,
+      "revision": "5be20db9509754dadad47689368639fcec739c00",
+      "split_source": "dev"
+    },
+    "splits": {
+      "test": {
+        "queries": 221,
+        "sha256": "5d140422d8580a7c2c39a906aee3591bd59d1ecb47061aab31c3470280083ca5"
+      },
+      "tuning": {
+        "queries": 325,
+        "sha256": "654907ef76795a7967a7d6801b8ce61e3abb398258690d94cd39eaca11f3289a"
+      },
+      "validation": {
+        "queries": 253,
+        "sha256": "ed4268e9949e9ef33062c5acbf80b824ad95fbac2669a585647152900d481a2c"
+      }
+    }
+  },
+  "miracl-fr": {
+    "docs_jsonl_sha256": "4c8d0061afa853cc3df685b8d5292a52484fd2c7f9964f7cb78ce9c76ce45010",
+    "meta": {
+      "corpus_passages_scanned": 14636953,
+      "corpus_revision": "d921ec7e349ce0d28daf30b2da9da5ee698bef0d",
+      "dataset": "miracl-fr",
+      "distractors": 100000,
+      "judged_documents": 3407,
+      "judged_missing": 0,
+      "licence": "apache-2.0 (Hugging Face card); passage text from Wikipedia",
+      "queries": 343,
+      "revision": "5be20db9509754dadad47689368639fcec739c00",
+      "split_source": "dev"
+    },
+    "splits": {
+      "test": {
+        "queries": 105,
+        "sha256": "415d9ef35cd64c0646d33324ffe4ac0bdf6f0cb54bb05a296046208a0fdecef3"
+      },
+      "tuning": {
+        "queries": 145,
+        "sha256": "d8bbea99aa5c7cb70aac59e90f7e34d5ceab1da5660d925b388ed60e1e2e16b5"
+      },
+      "validation": {
+        "queries": 93,
+        "sha256": "7a2dda31fade5b55aa7e7ec2af9747cfde82146607d3e3a23337079ea7a347d8"
+      }
+    }
+  },
+  "multihop-rag": {
+    "docs_jsonl_sha256": "651c1463fa29284d133c700efd11761df4fa3d1c6fa3383485c4e9f23deeb9be",
+    "meta": {
+      "dataset": "multihop-rag",
+      "documents": 609,
+      "licence": "odc-by (Hugging Face card); article text from news sites, licences not verified",
+      "queries": 2556,
+      "revision": "71ac0d0bd1f951d2d6b70311f7d2ae404e1ffa82"
+    },
+    "splits": {
+      "test": {
+        "queries": 762,
+        "sha256": "399d4957d0ba76ce1b3b1252fe4c2544821bf42e0b1288ada90a26b07ac9e56e"
+      },
+      "tuning": {
+        "queries": 1016,
+        "sha256": "00f52ee10ccfa72a5757f4a33cd446a25d860ee5c2e54d33567c687fd5b301e8"
+      },
+      "validation": {
+        "queries": 778,
+        "sha256": "bac781c0a3867ce5a63b4616ddf5758084243084e037492c568139b03821b7d7"
+      }
+    }
+  }
+}

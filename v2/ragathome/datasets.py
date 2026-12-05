@@ -176,6 +176,41 @@ def chunk_docs(docs):
     return chunks
 
 
+FROZEN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "benchmark", "frozen.json")
+
+
+def _queries_sha(queries):
+    rows = sorted((q["id"], q["text"], sorted(q["relevant"].items())) for q in queries)
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _file_sha(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def freeze(names):
+    """Records split fingerprints (ids, texts, judgements) and docs.jsonl hashes; refuses to overwrite an entry."""
+    frozen = json.load(open(FROZEN, encoding="utf-8")) if os.path.exists(FROZEN) else {}
+    for name in names:
+        if name in frozen:
+            raise ValueError(f"{name} already frozen")
+        path = os.path.join(DATA_DIR, "datasets", name)
+        queries = list(_read_jsonl(os.path.join(path, "queries.jsonl")))
+        meta = json.load(open(os.path.join(path, "meta.json"), encoding="utf-8"))
+        frozen[name] = {"meta": meta, "docs_jsonl_sha256": _file_sha(os.path.join(path, "docs.jsonl")),
+                        "splits": {s: {"queries": sum(q["split"] == s for q in queries),
+                                       "sha256": _queries_sha([q for q in queries if q["split"] == s])}
+                                   for s, _ in SPLITS}}
+    os.makedirs(os.path.dirname(FROZEN), exist_ok=True)
+    with open(FROZEN, "w", encoding="utf-8") as f:
+        json.dump(frozen, f, indent=2, sort_keys=True)
+    return frozen
+
+
 def load(name, split, max_docs=None, allow_test=False):
     """Returns (docs, queries). The final test split is refused unless allow_test (Olivier's approval)."""
     if split == "test" and not allow_test:
@@ -188,6 +223,10 @@ def load(name, split, max_docs=None, allow_test=False):
         docs.append(doc)
     ids = {d["id"] for d in docs}
     queries = [q for q in _read_jsonl(os.path.join(path, "queries.jsonl")) if q["split"] == split]
+    if os.path.exists(FROZEN):
+        entry = json.load(open(FROZEN, encoding="utf-8")).get(name)
+        if entry and entry["splits"][split]["sha256"] != _queries_sha(queries):
+            raise ValueError(f"{name}/{split} differs from the frozen benchmark")
     if any(not set(q["relevant"]) <= ids for q in queries):
         raise ValueError(f"max_docs={max_docs} drops judged documents; raise it")
     return docs, queries
@@ -197,7 +236,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Fetch public benchmark datasets at pinned revisions.")
     parser.add_argument("dataset", choices=["miracl-fr", "miracl-en", "multihop-rag"])
     parser.add_argument("--distractors", type=int, default=100_000)
+    parser.add_argument("--freeze", action="store_true", help="record fingerprints of an already fetched dataset")
     args = parser.parse_args(argv)
+    if args.freeze:
+        print(json.dumps(freeze([args.dataset])[args.dataset], indent=2))
+        return
     if args.dataset == "multihop-rag":
         meta = fetch_multihop()
     else:

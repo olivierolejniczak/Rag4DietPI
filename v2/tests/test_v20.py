@@ -98,6 +98,27 @@ class DatasetsTest(unittest.TestCase):
         with self.assertRaises(PermissionError):
             datasets.load("multihop-rag", "test")
 
+    def test_frozen_split_detects_change(self):
+        import json, os, tempfile
+        from unittest import mock
+        from ragathome import datasets
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "datasets", "toy")
+            os.makedirs(d)
+            q = {"id": "q", "text": "t", "relevant": {"a": 1}, "split": "validation"}
+            for fname, rows in (("docs.jsonl", [{"id": "a", "title": "", "text": "x"}]), ("queries.jsonl", [q])):
+                datasets._write_jsonl(os.path.join(d, fname), rows)
+            open(os.path.join(d, "meta.json"), "w").write("{}")
+            with mock.patch.object(datasets, "DATA_DIR", tmp), \
+                    mock.patch.object(datasets, "FROZEN", os.path.join(tmp, "frozen.json")):
+                datasets.freeze(["toy"])
+                self.assertEqual(len(datasets.load("toy", "validation")[1]), 1)
+                with self.assertRaises(ValueError):
+                    datasets.freeze(["toy"])
+                datasets._write_jsonl(os.path.join(d, "queries.jsonl"), [q | {"relevant": {"a": 2}}])
+                with self.assertRaises(ValueError):
+                    datasets.load("toy", "validation")
+
     def test_passages_map_to_documents(self):
         from ragathome import datasets
         corpus = {"d1::0": "alpha beta", "d1::1": "alpha gamma", "d2::0": "delta"}
