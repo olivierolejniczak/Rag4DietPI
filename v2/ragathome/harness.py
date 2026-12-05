@@ -13,9 +13,12 @@ from .timing import StageTimer
 
 def run(retriever, corpus, queries, config, repo_dir=".", warmup=1, k=50):
     timer = StageTimer()
-    for doc_id, text in corpus.items():
-        with timer.stage("upsert"):
-            retriever.upsert(doc_id, text)
+    if hasattr(retriever, "upsert_many"):
+        retriever.upsert_many(list(corpus.items()), timer)
+    else:
+        for doc_id, text in corpus.items():
+            with timer.stage("upsert"):
+                retriever.upsert(doc_id, text)
     for query in queries[:warmup]:
         retriever.search(query["text"], k)
     rows = []
@@ -61,13 +64,20 @@ def compare(baseline, candidate, metric="ndcg10"):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Synthetic smoke run (stand-in retriever).")
+    parser = argparse.ArgumentParser(description="Synthetic smoke run.")
     parser.add_argument("--out", required=True)
+    parser.add_argument("--retriever", choices=["memory", "baseline"], default="memory")
     args = parser.parse_args(argv)
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    retriever = MemoryBM25()
-    result = run(retriever, synthetic.CORPUS, synthetic.QUERIES,
-                 {"retriever": "memory-bm25 (stand-in)", "profile": "smoke"}, repo)
+    if args.retriever == "baseline":
+        from .baseline import QdrantBaseline
+        retriever = QdrantBaseline("rah_smoke_baseline")
+        retriever.reset()
+        config = {"retriever": "baseline dense+splade (qdrant rrf)", "profile": "smoke", **retriever.config}
+    else:
+        retriever = MemoryBM25()
+        config = {"retriever": "memory-bm25 (stand-in)", "profile": "smoke"}
+    result = run(retriever, synthetic.CORPUS, synthetic.QUERIES, config, repo)
     result["lifecycle_problems"] = lifecycle_check(retriever, synthetic.CORPUS,
                                                    synthetic.DELETED, synthetic.MODIFIED)
     with open(args.out, "w", encoding="utf-8") as f:

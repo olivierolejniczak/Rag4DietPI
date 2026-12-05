@@ -1,0 +1,121 @@
+"""Adapter for the current Rag4DietPI retrieval path: dense (FastEmbed) + SPLADE, Qdrant native RRF.
+
+Calls the unmodified lib/ helpers. Only the endpoint and collection are redirected to the
+separate V2 Qdrant (127.0.0.1:6433, collections prefixed rah_). The silent fallbacks of
+lib/hybrid_search.hybrid_search (HTTP, legacy, dense-only) are bypassed on purpose: a
+benchmark must fail loudly rather than measure a degraded path.
+"""
+import os
+import sys
+import uuid
+
+# Profile chosen by setup-rag-core.sh on this machine (15 GiB RAM): bge-base, 768 dims.
+BASELINE_ENV = {
+    "QDRANT_HOST": "http://127.0.0.1:6433",
+    "QDRANT_GRPC_PORT": "6434",
+    "QDRANT_CLIENT_ENABLED": "true",
+    "DENSE_VECTOR_NAME": "dense",
+    "SPARSE_VECTOR_NAME": "sparse",
+    "SPARSE_EMBED_ENABLED": "true",
+    "SPARSE_EMBED_MODEL": "prithivida/Splade_PP_en_v1",
+    "HYBRID_SEARCH_MODE": "native",
+    "FASTEMBED_MODEL": "BAAI/bge-base-en-v1.5",
+    "EMBEDDING_DIMENSION": "768",
+}
+REPO_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+LIB_DIR = os.path.join(REPO_DIR, "lib")
+# Models live outside the repo, next to the V2 Qdrant volume.
+DEFAULT_CACHE = os.path.join(os.path.dirname(REPO_DIR), "rag-at-home-data", "cache", "fastembed")
+_NS = uuid.UUID("5b0c1f6e-7d1a-4c64-9b5e-2f6a1d3c8e90")
+
+
+def point_id(doc_id):
+    return str(uuid.uuid5(_NS, doc_id))
+
+
+def versions(qdrant_host, cache_dir):
+    """Server, package and model-snapshot versions, recorded in the manifest."""
+    import glob
+    import importlib.metadata as md
+    import requests
+    pkgs = {}
+    for name in ("qdrant-client", "fastembed", "onnxruntime"):
+        try:
+            pkgs[name] = md.version(name)
+        except md.PackageNotFoundError:
+            pkgs[name] = None
+    snapshots = sorted(p.split("models--", 1)[1] for p in glob.glob(os.path.join(cache_dir, "models--*", "snapshots", "*")))
+    return {"qdrant_server": requests.get(qdrant_host, timeout=5).json().get("version"),
+            "packages": pkgs, "model_snapshots": snapshots}
+
+
+class QdrantBaseline:
+    def __init__(self, collection, batch_size=64, cache_dir=None, env=None):
+        if not collection.startswith("rah_"):
+            raise ValueError("V2 collections must be prefixed rah_")
+        os.environ.update(BASELINE_ENV, **(env or {}))
+        if os.environ["QDRANT_HOST"].endswith(":6333"):
+            raise ValueError("refusing to use the production Qdrant port 6333")
+        os.environ["FASTEMBED_CACHE_DIR"] = cache_dir or os.environ.get("FASTEMBED_CACHE_DIR") or DEFAULT_CACHE
+        if LIB_DIR not in sys.path:
+            sys.path.insert(0, LIB_DIR)
+        import embedding_helper, sparse_embedding_helper, hybrid_search, qdrant_hybrid_helper
+        self._dense, self._sparse = embedding_helper, sparse_embedding_helper
+        self._search, self._qh = hybrid_search, qdrant_hybrid_helper
+        self.collection, self.batch_size = collection, batch_size
+        self.config = {k: os.environ[k] for k in BASELINE_ENV} | {"collection": collection}
+        # lib/ silently degrades to dense-only when the query sparse embedding fails: check once up front.
+        if not hybrid_search._get_sparse_embedding("probe") or not hybrid_search._get_dense_embedding("probe"):
+            raise RuntimeError("SPLADE or dense query embedding unavailable")
+        self.config["versions"] = versions(os.environ["QDRANT_HOST"], os.environ["FASTEMBED_CACHE_DIR"])
+
+    def reset(self):
+        self._qh.delete_collection(self.collection)
+        if not self._qh.ensure_hybrid_collection(self.collection):
+            raise RuntimeError(f"cannot create collection {self.collection}")
+        from qdrant_client import models
+        self._client().create_payload_index(self.collection, "doc_id", models.PayloadSchemaType.KEYWORD)
+
+    def _client(self):
+        from qdrant_client_helper import get_client
+        client, _ = get_client()
+        if client is None:
+            raise RuntimeError("qdrant client unavailable")
+        return client
+
+    def embed(self, texts):
+        dense = self._dense.get_embeddings_batch(texts, batch_size=self.batch_size)
+        sparse = self._sparse.get_sparse_embeddings_batch(texts, batch_size=self.batch_size)
+        if any(s is None for s in sparse):
+            raise RuntimeError("sparse embedding failed")
+        return dense, sparse
+
+    def upsert_many(self, items, timer=None):
+        """items: list of (doc_id, text). Times embed and upsert separately when a timer is given."""
+        from contextlib import nullcontext
+        stage = timer.stage if timer else (lambda name: nullcontext())
+        for i in range(0, len(items), self.batch_size):
+            batch = items[i:i + self.batch_size]
+            texts = [t for _, t in batch]
+            with stage("embed"):
+                dense, sparse = self.embed(texts)
+            points = [{"id": point_id(d), "dense_vector": dv, "sparse_vector": sv,
+                       "payload": {"doc_id": d, "source": d, "text": t}}
+                      for (d, t), dv, sv in zip(batch, dense, sparse)]
+            with stage("upsert"):
+                if not self._qh.upload_hybrid_points(self.collection, points, self.batch_size):
+                    raise RuntimeError("point upload failed")
+
+    def upsert(self, doc_id, text):
+        self.upsert_many([(doc_id, text)])
+
+    def delete(self, doc_id):
+        from qdrant_client import models
+        self._client().delete(self.collection, wait=True, points_selector=models.FilterSelector(
+            filter=models.Filter(must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id))])))
+
+    def search(self, query, k):
+        results = self._search._hybrid_search_client(query, top_k=k, collection=self.collection)
+        if results is None:
+            raise RuntimeError("native hybrid search failed")
+        return [r["source"] for r in results]

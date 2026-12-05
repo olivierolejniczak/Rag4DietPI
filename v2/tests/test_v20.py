@@ -84,5 +84,12 @@ class HarnessTest(unittest.TestCase):
             self.assertLessEqual(set(query["relevant"]), set(synthetic.CORPUS))
 
 
+class BaselineGuardTest(unittest.TestCase):
+    def test_rejects_unprefixed_collection(self):
+        from ragathome.baseline import QdrantBaseline
+        with self.assertRaises(ValueError):
+            QdrantBaseline("documents")
+
+
 if __name__ == "__main__":
     unittest.main()
