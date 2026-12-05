@@ -91,8 +91,10 @@ class QdrantBaseline:
             return 0
 
     def embed(self, texts):
-        dense = self._dense.get_embeddings_batch(texts, batch_size=self.batch_size)
-        sparse = self._sparse.get_sparse_embeddings_batch(texts, batch_size=self.batch_size)
+        # lib/ default embedding batch (32), as ingest_main uses it; batch_size only groups uploads.
+        # SPLADE memory grows with batch x tokens x vocabulary: 64 reached 12.6 GB RSS and was OOM-killed.
+        dense = self._dense.get_embeddings_batch(texts)
+        sparse = self._sparse.get_sparse_embeddings_batch(texts)
         if any(s is None for s in sparse):
             raise RuntimeError("sparse embedding failed")
         return dense, sparse
