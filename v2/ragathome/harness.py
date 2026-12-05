@@ -11,16 +11,18 @@ from .manifest import build_manifest
 from .timing import StageTimer
 
 
-def run(retriever, corpus, queries, config, repo_dir=".", warmup=1, k=50, doc_of=None, index=True):
+def run(retriever, corpus, queries, config, repo_dir=".", warmup=1, k=50, doc_of=None, pending=None):
     """corpus: {passage_id: text}. doc_of maps a passage id to the judged document id (default: same).
-    Passages are fetched at 2*k so that k distinct documents usually remain after mapping."""
+    Passages are fetched at 2*k so that k distinct documents usually remain after mapping.
+    pending: passage ids still to index (default: all of corpus)."""
     timer = StageTimer()
     if hasattr(retriever, "timer"):
         retriever.timer = timer
-    if index and hasattr(retriever, "upsert_many"):
-        retriever.upsert_many(list(corpus.items()), timer)
-    elif index:
-        for doc_id, text in corpus.items():
+    items = [(p, corpus[p]) for p in (corpus if pending is None else pending)]
+    if items and hasattr(retriever, "upsert_many"):
+        retriever.upsert_many(items, timer)
+    else:
+        for doc_id, text in items:
             with timer.stage("upsert"):
                 retriever.upsert(doc_id, text)
     fetch = 2 * k if doc_of else k
@@ -78,7 +80,8 @@ def main(argv=None):
     parser.add_argument("--split", choices=["tuning", "validation", "test"], default="validation")
     parser.add_argument("--max-docs", type=int, help="nested deterministic subset size (source documents)")
     parser.add_argument("--allow-final-test", action="store_true", help="only with Olivier's approval")
-    parser.add_argument("--reuse-index", action="store_true", help="skip indexing if the collection is complete")
+    parser.add_argument("--reuse-index", action="store_true",
+                        help="keep the collection; index only passage ids it lacks (resume; assumes unchanged corpus)")
     args = parser.parse_args(argv)
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if args.dataset:
@@ -92,22 +95,23 @@ def main(argv=None):
         corpus, queries, doc_of = synthetic.CORPUS, synthetic.QUERIES, None
         config = {"profile": "smoke"}
         name = "smoke"
-    index = True
+    pending = None
     if args.retriever == "baseline":
-        from .baseline import QdrantBaseline
+        from .baseline import QdrantBaseline, point_id
         retriever = QdrantBaseline(f"rah_{name}_baseline")
-        if args.reuse_index and retriever.count() == len(corpus):
-            index = False
+        have = retriever.existing_ids() if args.reuse_index else set()
+        if have:
+            pending = [p for p in corpus if point_id(p) not in have]
         else:
             retriever.reset()
         config |= {"retriever": "baseline dense+splade (qdrant rrf)", **retriever.config}
     else:
         retriever = MemoryBM25()
         config |= {"retriever": "memory-bm25 (stand-in)"}
-    config["indexed_in_run"] = index
+    config["indexed_in_run"] = len(corpus) if pending is None else len(pending)
     from .resources import DATA_DIR, ResourceMonitor, container_pid, load_sheet
     with ResourceMonitor(DATA_DIR, container_pid("rah-qdrant")) as monitor:
-        result = run(retriever, corpus, queries, config, repo, doc_of=doc_of, index=index)
+        result = run(retriever, corpus, queries, config, repo, doc_of=doc_of, pending=pending)
     result["resources"] = monitor.summary
     if args.dataset:
         langs = {"miracl-fr": {"fr": 1.0}, "miracl-en": {"en": 1.0}, "multihop-rag": {"en": 1.0}}[args.dataset]

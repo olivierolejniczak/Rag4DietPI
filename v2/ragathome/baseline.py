@@ -90,6 +90,19 @@ class QdrantBaseline:
         except Exception:
             return 0
 
+    def existing_ids(self):
+        """Point ids already in the collection (empty if absent): lets an interrupted indexing resume."""
+        ids, offset = set(), None
+        try:
+            while True:
+                points, offset = self._client().scroll(self.collection, limit=10_000, offset=offset,
+                                                       with_payload=False, with_vectors=False)
+                ids.update(str(p.id) for p in points)
+                if offset is None:
+                    return ids
+        except Exception:
+            return set()
+
     def embed(self, texts):
         # lib/ default embedding batch (32), as ingest_main uses it; batch_size only groups uploads.
         # SPLADE memory grows with batch x tokens x vocabulary: 64 reached 12.6 GB RSS and was OOM-killed.
