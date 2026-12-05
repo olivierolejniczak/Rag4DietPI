@@ -83,6 +83,12 @@ class QdrantBaseline:
             raise RuntimeError("qdrant client unavailable")
         return client
 
+    def count(self):
+        try:
+            return self._client().count(self.collection, exact=True).count
+        except Exception:
+            return 0
+
     def embed(self, texts):
         dense = self._dense.get_embeddings_batch(texts, batch_size=self.batch_size)
         sparse = self._sparse.get_sparse_embeddings_batch(texts, batch_size=self.batch_size)

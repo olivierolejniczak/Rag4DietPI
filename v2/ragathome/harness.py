@@ -11,20 +11,25 @@ from .manifest import build_manifest
 from .timing import StageTimer
 
 
-def run(retriever, corpus, queries, config, repo_dir=".", warmup=1, k=50):
+def run(retriever, corpus, queries, config, repo_dir=".", warmup=1, k=50, doc_of=None, index=True):
+    """corpus: {passage_id: text}. doc_of maps a passage id to the judged document id (default: same).
+    Passages are fetched at 2*k so that k distinct documents usually remain after mapping."""
     timer = StageTimer()
-    if hasattr(retriever, "upsert_many"):
+    if index and hasattr(retriever, "upsert_many"):
         retriever.upsert_many(list(corpus.items()), timer)
-    else:
+    elif index:
         for doc_id, text in corpus.items():
             with timer.stage("upsert"):
                 retriever.upsert(doc_id, text)
+    fetch = 2 * k if doc_of else k
     for query in queries[:warmup]:
-        retriever.search(query["text"], k)
+        retriever.search(query["text"], fetch)
     rows = []
     for query in queries:
         with timer.stage("retrieval"):
-            ranked = retriever.search(query["text"], k)
+            ranked = retriever.search(query["text"], fetch)
+        if doc_of:
+            ranked = list(dict.fromkeys(doc_of(p) for p in ranked))[:k]
         relevant = query["relevant"]
         row = {"id": query["id"], "case": query.get("case"), "ranked": ranked}
         if relevant:  # unanswerable queries are judged on generation, not retrieval
@@ -64,26 +69,48 @@ def compare(baseline, candidate, metric="ndcg10"):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Synthetic smoke run.")
+    parser = argparse.ArgumentParser(description="Benchmark run: synthetic smoke set, or a public dataset.")
     parser.add_argument("--out", required=True)
     parser.add_argument("--retriever", choices=["memory", "baseline"], default="memory")
+    parser.add_argument("--dataset", choices=["miracl-fr", "miracl-en", "multihop-rag"])
+    parser.add_argument("--split", choices=["tuning", "validation", "test"], default="validation")
+    parser.add_argument("--max-docs", type=int, help="nested deterministic subset size (source documents)")
+    parser.add_argument("--allow-final-test", action="store_true", help="only with Olivier's approval")
+    parser.add_argument("--reuse-index", action="store_true", help="skip indexing if the collection is complete")
     args = parser.parse_args(argv)
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if args.dataset:
+        from . import datasets
+        docs, queries = datasets.load(args.dataset, args.split, args.max_docs, args.allow_final_test)
+        corpus, doc_of = datasets.chunk_docs(docs), datasets.doc_of
+        config = {"dataset": args.dataset, "split": args.split, "max_docs": args.max_docs,
+                  "source_documents": len(docs), "chunking": datasets.CHUNK}
+        name = f"{args.dataset.replace('-', '_')}_{args.max_docs or 'all'}"
+    else:
+        corpus, queries, doc_of = synthetic.CORPUS, synthetic.QUERIES, None
+        config = {"profile": "smoke"}
+        name = "smoke"
+    index = True
     if args.retriever == "baseline":
         from .baseline import QdrantBaseline
-        retriever = QdrantBaseline("rah_smoke_baseline")
-        retriever.reset()
-        config = {"retriever": "baseline dense+splade (qdrant rrf)", "profile": "smoke", **retriever.config}
+        retriever = QdrantBaseline(f"rah_{name}_baseline")
+        if args.reuse_index and retriever.count() == len(corpus):
+            index = False
+        else:
+            retriever.reset()
+        config |= {"retriever": "baseline dense+splade (qdrant rrf)", **retriever.config}
     else:
         retriever = MemoryBM25()
-        config = {"retriever": "memory-bm25 (stand-in)", "profile": "smoke"}
-    result = run(retriever, synthetic.CORPUS, synthetic.QUERIES, config, repo)
-    result["lifecycle_problems"] = lifecycle_check(retriever, synthetic.CORPUS,
-                                                   synthetic.DELETED, synthetic.MODIFIED)
+        config |= {"retriever": "memory-bm25 (stand-in)"}
+    config["indexed_in_run"] = index
+    result = run(retriever, corpus, queries, config, repo, doc_of=doc_of, index=index)
+    if not args.dataset:
+        result["lifecycle_problems"] = lifecycle_check(retriever, synthetic.CORPUS,
+                                                       synthetic.DELETED, synthetic.MODIFIED)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
-    print(json.dumps({"means": result["means"], "lifecycle_problems": result["lifecycle_problems"]}))
-    return 1 if result["lifecycle_problems"] else 0
+    print(json.dumps({"means": result["means"], "lifecycle_problems": result.get("lifecycle_problems")}))
+    return 1 if result.get("lifecycle_problems") else 0
 
 
 if __name__ == "__main__":

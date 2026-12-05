@@ -84,6 +84,29 @@ class HarnessTest(unittest.TestCase):
             self.assertLessEqual(set(query["relevant"]), set(synthetic.CORPUS))
 
 
+class DatasetsTest(unittest.TestCase):
+    def test_split_is_deterministic_and_balanced(self):
+        from ragathome import datasets
+        ids = [f"q{i}" for i in range(3000)]
+        splits = [datasets.split_of(q) for q in ids]
+        self.assertEqual(splits, [datasets.split_of(q) for q in ids])
+        for name, share in datasets.SPLITS:
+            self.assertAlmostEqual(splits.count(name) / len(ids), share / 100, delta=0.03)
+
+    def test_final_test_needs_approval(self):
+        from ragathome import datasets
+        with self.assertRaises(PermissionError):
+            datasets.load("multihop-rag", "test")
+
+    def test_passages_map_to_documents(self):
+        from ragathome import datasets
+        corpus = {"d1::0": "alpha beta", "d1::1": "alpha gamma", "d2::0": "delta"}
+        queries = [{"id": "q", "text": "alpha", "relevant": {"d1": 1}}]
+        result = harness.run(MemoryBM25(), corpus, queries, {}, doc_of=datasets.doc_of)
+        self.assertEqual(result["queries"][0]["ranked"], ["d1"])
+        self.assertEqual(datasets.doc_of("123#4::7"), "123#4")
+
+
 class BaselineGuardTest(unittest.TestCase):
     def test_rejects_unprefixed_collection(self):
         from ragathome.baseline import QdrantBaseline
