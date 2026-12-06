@@ -64,7 +64,8 @@ class QdrantBaseline:
         self._dense, self._sparse = embedding_helper, sparse_embedding_helper
         self._search, self._qh = hybrid_search, qdrant_hybrid_helper
         self.collection, self.batch_size = collection, batch_size
-        self.config = {k: os.environ[k] for k in BASELINE_ENV} | {"collection": collection}
+        self.config = {k: os.environ[k] for k in BASELINE_ENV} | {"collection": collection,
+                       "embed_batch": os.environ.get("RAH_EMBED_BATCH", "lib default (32)")}
         # lib/ silently degrades to dense-only when the query sparse embedding fails: check once up front.
         if not hybrid_search._get_sparse_embedding("probe") or not hybrid_search._get_dense_embedding("probe"):
             raise RuntimeError("SPLADE or dense query embedding unavailable")
@@ -106,8 +107,10 @@ class QdrantBaseline:
     def embed(self, texts):
         # lib/ default embedding batch (32), as ingest_main uses it; batch_size only groups uploads.
         # SPLADE memory grows with batch x tokens x vocabulary: 64 reached 12.6 GB RSS and was OOM-killed.
-        dense = self._dense.get_embeddings_batch(texts)
-        sparse = self._sparse.get_sparse_embeddings_batch(texts)
+        # RAH_EMBED_BATCH lowers the peak (onnxruntime arena) when RAM is short; vectors are unchanged.
+        kw = {"batch_size": int(os.environ["RAH_EMBED_BATCH"])} if os.environ.get("RAH_EMBED_BATCH") else {}
+        dense = self._dense.get_embeddings_batch(texts, **kw)
+        sparse = self._sparse.get_sparse_embeddings_batch(texts, **kw)
         if any(s is None for s in sparse):
             raise RuntimeError("sparse embedding failed")
         return dense, sparse
