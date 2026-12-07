@@ -62,6 +62,8 @@
     "MIRACL runs resumed after interruption: embedding timings cover only the resumed part, at batch 16; MultiHop at batch 32.",
     "MIRACL collections mix passages embedded at batch 32 and 16 (vectors expected near-identical, not verified).",
     "manifest dirty=true in MIRACL runs is due to untracked local tooling dirs (.claude/, v2/.boost/), not code.",
-    "Final test splits not used."
+    "Final test splits not used.",
+    "Third-party containers (production Qdrant 6333, searxng and 8 others) stopped on 2026-12-06 at ~09:50 UTC, mid-way through MIRACL-FR: machine load differs between runs and within MIRACL-FR; only rah-qdrant ran afterwards.",
+    "DietPi daily cron (/etc/cron.daily/dietpi, ~01:25 UTC) restarted docker.service via DietPi-Backup and DietPi-Sync; this interrupted MIRACL-FR on 2026-12-06 (Qdrant connection refused) and coincided with the end of MIRACL-EN on 2026-12-07 (results complete). Daily backup and sync disabled on 2026-12-07."
   ]
 }
