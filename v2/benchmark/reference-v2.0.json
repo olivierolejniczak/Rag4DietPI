@@ -1,0 +1,67 @@
+{
+  "reference": "v2.0 baseline dense+SPLADE (Qdrant RRF), validation splits",
+  "status": "measured; thresholds and acceptance not yet validated by Olivier",
+  "runs": {
+    "multihop-rag": {
+      "results_sha256": "d9b5779e55a9f304adb95c35f925fa24d122f374caf2898330a59d8f262c44a2",
+      "commit": "bebfb5202c3652e469761cbf8306fe71f073c45e",
+      "means": {
+        "ndcg10": 0.716637251770895,
+        "recall50": 0.9695652173913042,
+        "mrr": 0.7847272544283409
+      },
+      "scored_queries": 690,
+      "unscored_queries": 88,
+      "retrieval_p50_s": 0.39399796300858725,
+      "retrieval_p95_s": 0.6016954939987045,
+      "embed_batch": "lib default (32)",
+      "passages_indexed_in_run": 12083,
+      "passages_total": 12083,
+      "peak_process_rss_kib": 12167512,
+      "max_swap_used_kib": 4194300
+    },
+    "miracl-fr": {
+      "results_sha256": "2996fad40c6b87df43f92d15da565dbc57d8e53e1a707bfd1e5771fe0641c65c",
+      "commit": "eca318108ae02a3331e7f2e3a00e54f827a1139e",
+      "means": {
+        "ndcg10": 0.5246191378527281,
+        "recall50": 0.9525089605734767,
+        "mrr": 0.5092962980637267
+      },
+      "scored_queries": 93,
+      "unscored_queries": 0,
+      "retrieval_p50_s": 0.1741921920038294,
+      "retrieval_p95_s": 0.2393676570209209,
+      "embed_batch": "16",
+      "passages_indexed_in_run": 70717,
+      "passages_total": 106045,
+      "peak_process_rss_kib": 7482480,
+      "max_swap_used_kib": 3050240
+    },
+    "miracl-en": {
+      "results_sha256": "70fcb2f8dce664c8a1bbca447997f739d2e83eeef4d9803850277679702cfd23",
+      "commit": "eca318108ae02a3331e7f2e3a00e54f827a1139e",
+      "means": {
+        "ndcg10": 0.7915927084756628,
+        "recall50": 0.9960474308300395,
+        "mrr": 0.7985099441621182
+      },
+      "scored_queries": 253,
+      "unscored_queries": 0,
+      "retrieval_p50_s": 0.13908298901515082,
+      "retrieval_p95_s": 0.1916743490146473,
+      "embed_batch": "16",
+      "passages_indexed_in_run": 110998,
+      "passages_total": 112342,
+      "peak_process_rss_kib": 8627368,
+      "max_swap_used_kib": 2276864
+    }
+  },
+  "caveats": [
+    "Shared machine (production Qdrant, headroom proxy, other services): timings and RAM are not idle-machine figures.",
+    "MIRACL runs resumed after interruption: embedding timings cover only the resumed part, at batch 16; MultiHop at batch 32.",
+    "MIRACL collections mix passages embedded at batch 32 and 16 (vectors expected near-identical, not verified).",
+    "manifest dirty=true in MIRACL runs is due to untracked local tooling dirs (.claude/, v2/.boost/), not code.",
+    "Final test splits not used."
+  ]
+}
