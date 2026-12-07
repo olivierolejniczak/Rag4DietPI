@@ -69,7 +69,8 @@ class QdrantBaseline:
         self.sparse_from = sparse_from
         self.config = {k: os.environ[k] for k in BASELINE_ENV} | {"collection": collection,
                        "embed_batch": os.environ.get("RAH_EMBED_BATCH", "lib default (32)"),
-                       "sparse_vectors_from": sparse_from}
+                       "sparse_vectors_from": sparse_from,
+                       "dense_prefixes": [os.environ.get("RAH_QUERY_PREFIX", ""), os.environ.get("RAH_PASSAGE_PREFIX", "")]}
         # lib/ silently degrades to dense-only when the query sparse embedding fails: check once up front.
         if not hybrid_search._get_sparse_embedding("probe") or not hybrid_search._get_dense_embedding("probe"):
             raise RuntimeError("SPLADE or dense query embedding unavailable")
@@ -113,11 +114,16 @@ class QdrantBaseline:
         # SPLADE memory grows with batch x tokens x vocabulary: 64 reached 12.6 GB RSS and was OOM-killed.
         # RAH_EMBED_BATCH lowers the peak (onnxruntime arena) when RAM is short; vectors are unchanged.
         kw = self._batch_kw()
-        dense = self._dense.get_embeddings_batch(texts, **kw)
+        dense = self._dense.get_embeddings_batch(self._passages(texts), **kw)
         sparse = self._sparse.get_sparse_embeddings_batch(texts, **kw)
         if any(s is None for s in sparse):
             raise RuntimeError("sparse embedding failed")
         return dense, sparse
+
+    @staticmethod
+    def _passages(texts):
+        prefix = os.environ.get("RAH_PASSAGE_PREFIX", "")
+        return [prefix + t for t in texts] if prefix else texts
 
     def _batch_kw(self):
         return {"batch_size": int(os.environ["RAH_EMBED_BATCH"])} if os.environ.get("RAH_EMBED_BATCH") else {}
@@ -148,7 +154,7 @@ class QdrantBaseline:
             texts = [t for _, t in batch]
             if self.sparse_from:
                 with stage("embed"):
-                    dense = self._dense.get_embeddings_batch(texts, **self._batch_kw())
+                    dense = self._dense.get_embeddings_batch(self._passages(texts), **self._batch_kw())
                 with stage("sparse_copy"):
                     sparse = self.copied_sparse(batch)
             else:
@@ -175,7 +181,8 @@ class QdrantBaseline:
         # Dense query vector computed here only to time it apart; lib/ uses it as is (same vector, same path).
         timer = self.timer
         with timer.stage("query_embed_dense") if timer else nullcontext():
-            dense = self._search._get_dense_embedding(query)
+            # Prefix only the dense query vector (e5 models); SPLADE still sees the raw query.
+            dense = self._search._get_dense_embedding(os.environ.get("RAH_QUERY_PREFIX", "") + query)
         with timer.stage("query_sparse_embed+qdrant_rrf") if timer else nullcontext():
             results = self._search._hybrid_search_client(query, top_k=k, hyde_embedding=dense, collection=self.collection)
         if results is None:
