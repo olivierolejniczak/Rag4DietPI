@@ -51,7 +51,7 @@ def versions(qdrant_host, cache_dir):
 
 
 class QdrantBaseline:
-    def __init__(self, collection, batch_size=64, cache_dir=None, env=None):
+    def __init__(self, collection, batch_size=64, cache_dir=None, env=None, sparse_from=None):
         if not collection.startswith("rah_"):
             raise ValueError("V2 collections must be prefixed rah_")
         os.environ.update(BASELINE_ENV, **(env or {}))
@@ -64,8 +64,12 @@ class QdrantBaseline:
         self._dense, self._sparse = embedding_helper, sparse_embedding_helper
         self._search, self._qh = hybrid_search, qdrant_hybrid_helper
         self.collection, self.batch_size = collection, batch_size
+        # V2.1 experiment flag: copy SPLADE passage vectors from the reference collection (same model,
+        # same text, so same vectors) instead of recomputing them; only the dense model is re-embedded.
+        self.sparse_from = sparse_from
         self.config = {k: os.environ[k] for k in BASELINE_ENV} | {"collection": collection,
-                       "embed_batch": os.environ.get("RAH_EMBED_BATCH", "lib default (32)")}
+                       "embed_batch": os.environ.get("RAH_EMBED_BATCH", "lib default (32)"),
+                       "sparse_vectors_from": sparse_from}
         # lib/ silently degrades to dense-only when the query sparse embedding fails: check once up front.
         if not hybrid_search._get_sparse_embedding("probe") or not hybrid_search._get_dense_embedding("probe"):
             raise RuntimeError("SPLADE or dense query embedding unavailable")
@@ -108,12 +112,32 @@ class QdrantBaseline:
         # lib/ default embedding batch (32), as ingest_main uses it; batch_size only groups uploads.
         # SPLADE memory grows with batch x tokens x vocabulary: 64 reached 12.6 GB RSS and was OOM-killed.
         # RAH_EMBED_BATCH lowers the peak (onnxruntime arena) when RAM is short; vectors are unchanged.
-        kw = {"batch_size": int(os.environ["RAH_EMBED_BATCH"])} if os.environ.get("RAH_EMBED_BATCH") else {}
+        kw = self._batch_kw()
         dense = self._dense.get_embeddings_batch(texts, **kw)
         sparse = self._sparse.get_sparse_embeddings_batch(texts, **kw)
         if any(s is None for s in sparse):
             raise RuntimeError("sparse embedding failed")
         return dense, sparse
+
+    def _batch_kw(self):
+        return {"batch_size": int(os.environ["RAH_EMBED_BATCH"])} if os.environ.get("RAH_EMBED_BATCH") else {}
+
+    def copied_sparse(self, batch):
+        """SPLADE vectors of the reference collection for unchanged passages; recomputed otherwise."""
+        name = os.environ["SPARSE_VECTOR_NAME"]
+        ids = [point_id(d) for d, _ in batch]
+        got = {str(p.id): p for p in self._client().retrieve(self.sparse_from, ids, with_payload=["text"],
+                                                              with_vectors=[name])}
+        out = []
+        for i, (_, text) in zip(ids, batch):
+            p = got.get(i)
+            if p is not None and p.payload.get("text") == text:
+                out.append({"indices": list(p.vector[name].indices), "values": list(p.vector[name].values)})
+            else:
+                out.append(self._sparse.get_sparse_embeddings_batch([text], **self._batch_kw())[0])
+                if out[-1] is None:
+                    raise RuntimeError("sparse embedding failed")
+        return out
 
     def upsert_many(self, items, timer=None):
         """items: list of (doc_id, text). Times embed and upsert separately when a timer is given."""
@@ -122,8 +146,14 @@ class QdrantBaseline:
         for i in range(0, len(items), self.batch_size):
             batch = items[i:i + self.batch_size]
             texts = [t for _, t in batch]
-            with stage("embed"):
-                dense, sparse = self.embed(texts)
+            if self.sparse_from:
+                with stage("embed"):
+                    dense = self._dense.get_embeddings_batch(texts, **self._batch_kw())
+                with stage("sparse_copy"):
+                    sparse = self.copied_sparse(batch)
+            else:
+                with stage("embed"):
+                    dense, sparse = self.embed(texts)
             points = [{"id": point_id(d), "dense_vector": dv, "sparse_vector": sv,
                        "payload": {"doc_id": d, "source": d, "text": t}}
                       for (d, t), dv, sv in zip(batch, dense, sparse)]

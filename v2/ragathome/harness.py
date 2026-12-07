@@ -82,6 +82,8 @@ def main(argv=None):
     parser.add_argument("--allow-final-test", action="store_true", help="only with Olivier's approval")
     parser.add_argument("--reuse-index", action="store_true",
                         help="keep the collection; index only passage ids it lacks (resume; assumes unchanged corpus)")
+    parser.add_argument("--dense-model", help="V2.1 experiment: FastEmbed dense model replacing the baseline one "
+                        "(own collection; SPLADE vectors copied from the baseline collection, which must be complete)")
     args = parser.parse_args(argv)
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if args.dataset:
@@ -98,7 +100,14 @@ def main(argv=None):
     pending = None
     if args.retriever == "baseline":
         from .baseline import QdrantBaseline, point_id
-        retriever = QdrantBaseline(f"rah_{name}_baseline")
+        if args.dense_model:
+            from fastembed import TextEmbedding
+            dim = next(m["dim"] for m in TextEmbedding.list_supported_models() if m["model"] == args.dense_model)
+            slug = args.dense_model.split("/")[-1].lower().replace("-", "_").replace(".", "_")
+            retriever = QdrantBaseline(f"rah_{name}_dense_{slug}", sparse_from=f"rah_{name}_baseline",
+                                       env={"FASTEMBED_MODEL": args.dense_model, "EMBEDDING_DIMENSION": str(dim)})
+        else:
+            retriever = QdrantBaseline(f"rah_{name}_baseline")
         have = retriever.existing_ids() if args.reuse_index else set()
         if have:
             pending = [p for p in corpus if point_id(p) not in have]
