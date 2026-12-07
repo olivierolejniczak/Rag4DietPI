@@ -1,6 +1,6 @@
 {
   "reference": "v2.0 baseline dense+SPLADE (Qdrant RRF), validation splits",
-  "status": "measured; thresholds and acceptance not yet validated by Olivier",
+  "status": "validated by Olivier on 2026-12-07 (scores as reference; timings/RAM to be re-measured on an idle machine at the first V2.1 benchmark)",
   "runs": {
     "multihop-rag": {
       "results_sha256": "d9b5779e55a9f304adb95c35f925fa24d122f374caf2898330a59d8f262c44a2",
@@ -65,5 +65,10 @@
     "Final test splits not used.",
     "Third-party containers (production Qdrant 6333, searxng and 8 others) stopped on 2026-12-06 at ~09:50 UTC, mid-way through MIRACL-FR: machine load differs between runs and within MIRACL-FR; only rah-qdrant ran afterwards.",
     "DietPi daily cron (/etc/cron.daily/dietpi, ~01:25 UTC) restarted docker.service via DietPi-Backup and DietPi-Sync; this interrupted MIRACL-FR on 2026-12-06 (Qdrant connection refused) and coincided with the end of MIRACL-EN on 2026-12-07 (results complete). Daily backup and sync disabled on 2026-12-07."
-  ]
+  ],
+  "decision_rules": {
+    "gate_2_ndcg10": "non-inferiority margin 0.01 (absolute) on the per-query mean pooled over the validation queries of all three datasets (MultiHop-RAG 690, MIRACL-FR 93, MIRACL-EN 253); per-dataset results published as indicative; no dataset may regress beyond its own 95% bootstrap interval",
+    "gate_1_latency": "end-to-end p95 < 60 s (kept as proposed); retrieval-only p95 target <= 5 s",
+    "gate_5_disk": "disk ceiling set before each step (10k, then 100k passages); at least 20% free space kept on the system disk (NVMe, 469 GiB filesystem holding rag-at-home-data)"
+  }
 }
