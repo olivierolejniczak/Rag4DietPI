@@ -69,6 +69,7 @@
   "decision_rules": {
     "gate_2_ndcg10": "non-inferiority margin 0.01 (absolute) on the per-query mean pooled over the validation queries of all three datasets (MultiHop-RAG 690, MIRACL-FR 93, MIRACL-EN 253); per-dataset results published as indicative; no dataset may regress beyond its own 95% bootstrap interval",
     "gate_1_latency": "end-to-end p95 < 60 s (kept as proposed); retrieval-only p95 target <= 5 s",
-    "gate_5_disk": "disk ceiling set before each step (10k, then 100k passages); at least 20% free space kept on the system disk (NVMe, 469 GiB filesystem holding rag-at-home-data)"
+    "gate_5_disk": "disk ceiling set before each step (10k, then 100k passages); at least 20% free space kept on the system disk (NVMe, 469 GiB filesystem holding rag-at-home-data)",
+    "profiles": "Approved by Olivier on 2026-12-07. KEEP/REVERT/INCONCLUSIVE decided on the nightly profile: validation queries unchanged; MIRACL corpus = judged passages + first 10 000 distractors (--max-docs 13407 fr / 17921 en, deterministic nested subset), MultiHop-RAG complete; baseline and candidate on the same subset. Release profile (complete corpus) only for a KEEP candidate, before freezing it as the new reference."
   }
 }
