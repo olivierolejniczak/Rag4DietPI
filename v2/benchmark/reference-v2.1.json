@@ -1,0 +1,103 @@
+{
+  "reference": "v2.1 dense multilingual-e5-large (query:/passage: prefixes) + SPLADE, Qdrant RRF, validation splits, complete corpora",
+  "status": "frozen 2026-12-10 with Olivier's approval; supersedes v2.0 for V2.2+ comparisons; NOT the default path (flag --dense-model only)",
+  "model": "intfloat/multilingual-e5-large (1024 dim)",
+  "runs": {
+    "miracl-fr": {
+      "results_file": "results/release/v21b-miracl-fr.json",
+      "results_sha256": "d221ad55922ffc74e0204ffc65001f8c38f012d06e776ca9bb97ae459feeed71",
+      "commit": "3e45529471be0464b5e762103fddef8b139cb352",
+      "means": {
+        "ndcg10": 0.678236494736787,
+        "recall50": 1.0,
+        "mrr": 0.6345980184689866
+      },
+      "scored_queries": 93,
+      "vs_v2.0": {
+        "verdict": "KEEP",
+        "mean_delta_ndcg10": 0.15361735688405903,
+        "ci95": [
+          0.10823186897429184,
+          0.20164707486129319
+        ]
+      },
+      "retrieval_p50_s": 0.20230187696870416,
+      "retrieval_p95_s": 0.24632704997202381,
+      "query_embed_dense_p50_s": 0.13048772001639009,
+      "peak_process_rss_kib": 4089792,
+      "min_mem_available_kib": 6541700,
+      "max_swap_used_kib": 4499200,
+      "end_data_dir_bytes": 16491942188
+    },
+    "miracl-en": {
+      "results_file": "results/release/v21b-miracl-en.json",
+      "results_sha256": "0a23eb09af88fff2591f3cd2eefc6b5e285d5aed93fcb4318e9d3075a23187f6",
+      "commit": "3e45529471be0464b5e762103fddef8b139cb352",
+      "means": {
+        "ndcg10": 0.803385046928376,
+        "recall50": 0.9986824769433464,
+        "mrr": 0.8126008532530271
+      },
+      "scored_queries": 253,
+      "vs_v2.0": {
+        "verdict": "KEEP",
+        "mean_delta_ndcg10": 0.011792338452713309,
+        "ci95": [
+          -0.0025964126143709536,
+          0.025042247737195898
+        ]
+      },
+      "retrieval_p50_s": 0.19542958796955645,
+      "retrieval_p95_s": 0.23342467000475153,
+      "query_embed_dense_p50_s": 0.13384476001374424,
+      "peak_process_rss_kib": 3530168,
+      "min_mem_available_kib": 7113236,
+      "max_swap_used_kib": 4635136,
+      "end_data_dir_bytes": 17493728222
+    },
+    "multihop-rag": {
+      "results_file": "results/nightly/v21b-multihop-rag.json",
+      "results_sha256": "f339906e82b8141d3e46fb7e5d37f410434993c3886887c89d0607e11f90f2f6",
+      "commit": "3e45529471be0464b5e762103fddef8b139cb352",
+      "means": {
+        "ndcg10": 0.715992762137211,
+        "recall50": 0.974154589371981,
+        "mrr": 0.7790828360329635
+      },
+      "scored_queries": 690,
+      "vs_v2.0": {
+        "verdict": "INCONCLUSIVE",
+        "mean_delta_ndcg10": -0.000644489633683906,
+        "ci95": [
+          -0.011446568267068611,
+          0.009640617579358097
+        ]
+      },
+      "retrieval_p50_s": 0.3738741429988295,
+      "retrieval_p95_s": 0.46013363398378715,
+      "query_embed_dense_p50_s": 0.21656819101190194,
+      "peak_process_rss_kib": 3515620,
+      "min_mem_available_kib": 7415472,
+      "max_swap_used_kib": 3020800,
+      "end_data_dir_bytes": 15514467264
+    }
+  },
+  "pooled_vs_v2.0": {
+    "verdict": "KEEP",
+    "mean_delta_ndcg10": 0.016240519277521282,
+    "ci95": [
+      0.0067179595037139,
+      0.026061187168159174
+    ],
+    "queries": 1036
+  },
+  "caveats": [
+    "SPLADE passage vectors copied from the V2.0 reference collections (same model and text): ingestion times are not comparable to V2.0.",
+    "MultiHop-RAG run executed at the nightly step (collection = complete corpus), mixed with idle-machine conditions; MIRACL runs at release step.",
+    "zram swap active (installed 2026-12-07 06:52 by Olivier); V2.0 measured without it: RAM/swap not comparable.",
+    "MIRACL-FR/EN release runs resumed from point copies of the nightly subset; embed batch 16; run under systemd for EN.",
+    "manifest dirty=true due to untracked local tooling dirs (.claude/, .boost/, v2/.boost/), not code.",
+    "Retrieval p95 slightly higher than V2.0 (query embedding with the larger model); production default unchanged (bge-base-en).",
+    "Final test splits not used."
+  ]
+}
