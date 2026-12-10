@@ -84,6 +84,8 @@ def main(argv=None):
                         help="keep the collection; index only passage ids it lacks (resume; assumes unchanged corpus)")
     parser.add_argument("--dense-model", help="V2.1 experiment: FastEmbed dense model replacing the baseline one "
                         "(own collection; SPLADE vectors copied from the baseline collection, which must be complete)")
+    parser.add_argument("--sparse", choices=["splade", "bm25"], default="splade",
+                        help="V2.1 experiment: sparse side of the hybrid (bm25 needs --dense-model; dense vectors are copied)")
     args = parser.parse_args(argv)
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if args.dataset:
@@ -107,7 +109,12 @@ def main(argv=None):
             env = {"FASTEMBED_MODEL": args.dense_model, "EMBEDDING_DIMENSION": str(dim)}
             if "e5" in slug:  # e5 models are trained with these prefixes
                 env |= {"RAH_QUERY_PREFIX": "query: ", "RAH_PASSAGE_PREFIX": "passage: "}
-            retriever = QdrantBaseline(f"rah_{name}_dense_{slug}", sparse_from=f"rah_{name}_baseline", env=env)
+            if args.sparse == "bm25":
+                from .bm25hybrid import Bm25Baseline
+                retriever = Bm25Baseline(f"rah_{name}_dense_{slug}_bm25", source=f"rah_{name}_dense_{slug}", env=env,
+                                         language="french" if args.dataset == "miracl-fr" else "english")
+            else:
+                retriever = QdrantBaseline(f"rah_{name}_dense_{slug}", sparse_from=f"rah_{name}_baseline", env=env)
         else:
             retriever = QdrantBaseline(f"rah_{name}_baseline")
         have = retriever.existing_ids() if args.reuse_index else set()
