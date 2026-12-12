@@ -9,12 +9,18 @@ from contextlib import nullcontext
 from .baseline import QdrantBaseline
 
 MODEL = "jinaai/jina-reranker-v2-base-multilingual"
+MMARCO = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
 
 
 class Reranked(QdrantBaseline):
-    def __init__(self, collection, top_n=20, model=MODEL, **kw):
+    def __init__(self, collection, top_n=20, model=None, **kw):
         super().__init__(collection, **kw)
+        from fastembed.common.model_description import ModelSource
         from fastembed.rerank.cross_encoder import TextCrossEncoder
+        model = model or os.environ.get("RAH_RERANK_MODEL", MODEL)
+        if model == MMARCO:  # not in FastEmbed's catalogue: register the official ONNX (Apache-2.0)
+            TextCrossEncoder.add_custom_model(model, ModelSource(hf=model), model_file="onnx/model.onnx",
+                                              license="apache-2.0", size_in_gb=0.47)
         self._ce = TextCrossEncoder(model, cache_dir=os.environ["FASTEMBED_CACHE_DIR"])
         self.top_n = top_n
         self.config |= {"reranker": model, "rerank_top_n": top_n}
