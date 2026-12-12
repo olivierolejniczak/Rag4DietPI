@@ -1,0 +1,75 @@
+{
+ "reference": "v2.2 = v2.1 (e5-large + SPLADE) + weighted RRF per query language (dense weight 4 if French, else 1), nightly profile, validation splits",
+ "status": "frozen 2026-12-12 with Olivier's approval; supersedes v2.1 for V2.3 comparisons; NOT the default path (env RAH_LANG_WEIGHTS=fr=4 + --dense-weight 1 only)",
+ "weights_selected_on": "tuning split (V2.2-a sweep), never on validation",
+ "runs": {
+  "miracl-fr": {
+   "results_file": "results/langw/v22c-miracl-fr.json",
+   "results_sha256": "e2123573f2bbdbe02dfa66c848ea38dc865272fe01f4a2d60578b36ed4efe2b2",
+   "means": {
+    "ndcg10": 0.7837593809762159,
+    "recall50": 1.0,
+    "mrr": 0.7531874039938559
+   },
+   "vs_v2.1_nightly": {
+    "verdict": "KEEP",
+    "mean_delta_ndcg10": 0.07042712684898375,
+    "ci95": [
+     0.04214777904893051,
+     0.10062287177719069
+    ]
+   },
+   "retrieval_p95_s": 0.39204388204962015
+  },
+  "miracl-en": {
+   "results_file": "results/langw/v22c-miracl-en.json",
+   "results_sha256": "1597f6182bd49de004f2c6d6c7b470c19de74afc75fa8906aa12b0e80a10bb2b",
+   "means": {
+    "ndcg10": 0.8116435864513243,
+    "recall50": 1.0,
+    "mrr": 0.8223361508934631
+   },
+   "vs_v2.1_nightly": {
+    "verdict": "KEEP",
+    "mean_delta_ndcg10": 0.002501317095318883,
+    "ci95": [
+     -0.0007460525867572718,
+     0.006652076272479423
+    ]
+   },
+   "retrieval_p95_s": 0.35367133805993944
+  },
+  "multihop-rag": {
+   "results_file": "results/langw/v22c-multihop-rag.json",
+   "results_sha256": "8ddccb378368f64f7b0f98b1025be34679cb5c9b3fd89969f9755e5734b1773d",
+   "means": {
+    "ndcg10": 0.7151230201063942,
+    "recall50": 0.974154589371981,
+    "mrr": 0.7775392427502398
+   },
+   "vs_v2.1_nightly": {
+    "verdict": "KEEP",
+    "mean_delta_ndcg10": -0.000869742030817038,
+    "ci95": [
+     -0.002343000912808631,
+     0.0003699800071082916
+    ]
+   },
+   "retrieval_p95_s": 0.5318416260415688
+  }
+ },
+ "pooled_vs_v2.1": {
+  "verdict": "KEEP",
+  "mean_delta_ndcg10": 0.006353700792285144,
+  "ci95": [
+   0.003266906867038386,
+   0.00973296137126267
+  ],
+  "queries": 1036
+ },
+ "caveats": [
+  "nightly profile only (no release run of V2.2-c)",
+  "only fr/en tested; langdetect (seed 0) not a declared dependency",
+  "detected-language counts not recorded in results"
+ ]
+}
