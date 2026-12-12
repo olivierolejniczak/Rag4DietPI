@@ -11,6 +11,8 @@ from .oneroute import OneRoute
 
 RRF_K = int(os.environ.get("RAH_RRF_K", "1"))
 RANK0 = int(os.environ.get("RAH_RRF_RANK0", "1"))
+# V2.2-c: per-language dense weight, e.g. RAH_LANG_WEIGHTS="fr=4"; other languages use --dense-weight
+LANG_W = {k: float(v) for k, v in (kv.split("=") for kv in os.environ.get("RAH_LANG_WEIGHTS", "").split(",") if kv)}
 
 
 class WeightedRrf(OneRoute):
@@ -18,10 +20,22 @@ class WeightedRrf(OneRoute):
         super().__init__(collection, "splade", **kw)
         self.dense_weight = float(dense_weight)
         self.config |= {"route": "dense+splade weighted RRF", "dense_weight": self.dense_weight,
-                        "rrf_k": RRF_K, "rrf_rank0": RANK0}
+                        "rrf_k": RRF_K, "rrf_rank0": RANK0, "lang_weights": LANG_W}
+        self.langs = {}  # detected language counts, for the report
 
     def search(self, query, k):
         from qdrant_client import models
+        w_dense = self.dense_weight
+        if LANG_W:
+            from langdetect import DetectorFactory, detect
+            DetectorFactory.seed = 0
+            try:
+                lang = detect(query)
+            except Exception:
+                lang = "?"
+            self.langs[lang] = self.langs.get(lang, 0) + 1
+            self.config["detected_languages"] = self.langs
+            w_dense = LANG_W.get(lang, w_dense)
         timer = self.timer
         with timer.stage("query_embed_dense") if timer else nullcontext():
             dense = self._search._get_dense_embedding(os.environ.get("RAH_QUERY_PREFIX", "") + query)
@@ -33,7 +47,7 @@ class WeightedRrf(OneRoute):
             for q, using in ((dense, "dense"), (models.SparseVector(indices=s["indices"], values=s["values"]), "sparse")):
                 lists.append(c.query_points(self.collection, query=q, using=using, limit=k * 2, with_payload=["source"]).points)
             score, src = {}, {}
-            for w, pts in zip((self.dense_weight, 1.0), lists):
+            for w, pts in zip((w_dense, 1.0), lists):
                 for r, p in enumerate(pts):
                     score[p.id] = score.get(p.id, 0.0) + w / (RRF_K + RANK0 + r)
                     src[p.id] = p.payload["source"]
