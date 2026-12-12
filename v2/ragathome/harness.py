@@ -90,6 +90,8 @@ def main(argv=None):
                         help="V2.2 ablation: query one route of the e5 collections (needs --dense-model, --reuse-index)")
     parser.add_argument("--dense-weight", type=float,
                         help="V2.2 experiment: dense+SPLADE weighted RRF (client-side), weight of the dense route (SPLADE = 1)")
+    parser.add_argument("--rerank-top-n", type=int,
+                        help="V2.2 experiment: cross-encoder rerank of the top N of the e5+SPLADE fusion (needs --dense-model)")
     args = parser.parse_args(argv)
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if args.dataset:
@@ -113,7 +115,10 @@ def main(argv=None):
             env = {"FASTEMBED_MODEL": args.dense_model, "EMBEDDING_DIMENSION": str(dim)}
             if "e5" in slug:  # e5 models are trained with these prefixes
                 env |= {"RAH_QUERY_PREFIX": "query: ", "RAH_PASSAGE_PREFIX": "passage: "}
-            if args.dense_weight is not None:
+            if args.rerank_top_n:
+                from .rerank import Reranked
+                retriever = Reranked(f"rah_{name}_dense_{slug}", args.rerank_top_n, env=env)
+            elif args.dense_weight is not None:
                 from .weighted import WeightedRrf
                 retriever = WeightedRrf(f"rah_{name}_dense_{slug}", args.dense_weight, env=env)
             elif args.only:
