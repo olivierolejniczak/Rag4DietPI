@@ -86,6 +86,8 @@ def main(argv=None):
                         "(own collection; SPLADE vectors copied from the baseline collection, which must be complete)")
     parser.add_argument("--sparse", choices=["splade", "bm25"], default="splade",
                         help="V2.1 experiment: sparse side of the hybrid (bm25 needs --dense-model; dense vectors are copied)")
+    parser.add_argument("--only", choices=["dense", "splade", "bm25"],
+                        help="V2.2 ablation: query one route of the e5 collections (needs --dense-model, --reuse-index)")
     args = parser.parse_args(argv)
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if args.dataset:
@@ -109,7 +111,12 @@ def main(argv=None):
             env = {"FASTEMBED_MODEL": args.dense_model, "EMBEDDING_DIMENSION": str(dim)}
             if "e5" in slug:  # e5 models are trained with these prefixes
                 env |= {"RAH_QUERY_PREFIX": "query: ", "RAH_PASSAGE_PREFIX": "passage: "}
-            if args.sparse == "bm25":
+            if args.only:
+                from .oneroute import OneRoute
+                suffix = "_bm25" if args.only == "bm25" else ""
+                retriever = OneRoute(f"rah_{name}_dense_{slug}{suffix}", args.only, env=env,
+                                     language="french" if args.dataset == "miracl-fr" else "english")
+            elif args.sparse == "bm25":
                 from .bm25hybrid import Bm25Baseline
                 retriever = Bm25Baseline(f"rah_{name}_dense_{slug}_bm25", source=f"rah_{name}_dense_{slug}", env=env,
                                          language="french" if args.dataset == "miracl-fr" else "english")
