@@ -88,6 +88,8 @@ def main(argv=None):
                         help="V2.1 experiment: sparse side of the hybrid (bm25 needs --dense-model; dense vectors are copied)")
     parser.add_argument("--only", choices=["dense", "splade", "bm25"],
                         help="V2.2 ablation: query one route of the e5 collections (needs --dense-model, --reuse-index)")
+    parser.add_argument("--dense-weight", type=float,
+                        help="V2.2 experiment: dense+SPLADE weighted RRF (client-side), weight of the dense route (SPLADE = 1)")
     args = parser.parse_args(argv)
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if args.dataset:
@@ -111,7 +113,10 @@ def main(argv=None):
             env = {"FASTEMBED_MODEL": args.dense_model, "EMBEDDING_DIMENSION": str(dim)}
             if "e5" in slug:  # e5 models are trained with these prefixes
                 env |= {"RAH_QUERY_PREFIX": "query: ", "RAH_PASSAGE_PREFIX": "passage: "}
-            if args.only:
+            if args.dense_weight is not None:
+                from .weighted import WeightedRrf
+                retriever = WeightedRrf(f"rah_{name}_dense_{slug}", args.dense_weight, env=env)
+            elif args.only:
                 from .oneroute import OneRoute
                 suffix = "_bm25" if args.only == "bm25" else ""
                 retriever = OneRoute(f"rah_{name}_dense_{slug}{suffix}", args.only, env=env,
