@@ -401,7 +401,7 @@ DEFAULT_WHITELIST = {
     'pulseway', 'atera', 'syncro', 'acronis', 'veeam',
     'fortinet', 'sophos', 'crowdstrike', 'sentinelone',
     'zscaler', 'okta', 'jamf', 'intune', 'autopilot',
-    'alticap', 'cloudshield', 'acme',  # User companies
+    'cloudshield', 'acme',  # User companies
     # Cloud providers
     'aws', 'azure', 'gcp', 'oci', 'digitalocean', 'vultr', 'linode', 'ovh', 'scaleway',
     # Software
