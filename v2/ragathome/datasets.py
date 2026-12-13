@@ -164,14 +164,14 @@ def fetch_multihop():
     return meta
 
 
-def chunk_docs(docs):
+def chunk_docs(docs, chunk=None):
     """Same chunking as the baseline ingest (smart_chunk, title line); returns {chunk_id: text}."""
     if LIB_DIR not in sys.path:
         sys.path.insert(0, LIB_DIR)
     from smart_chunker import smart_chunk
     chunks = {}
     for doc in docs:
-        for n, c in enumerate(smart_chunk(doc["text"], **CHUNK)):
+        for n, c in enumerate(smart_chunk(doc["text"], **(chunk or CHUNK))):
             chunks[f"{doc['id']}{SEP}{n}"] = f"[Document : {doc['title']}]\n\n{c['text']}"
     return chunks
 

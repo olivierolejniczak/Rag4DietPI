@@ -95,15 +95,21 @@ def main(argv=None):
     parser.add_argument("--graph-per-seed", type=int, default=5)
     parser.add_argument("--rerank-top-n", type=int,
                         help="V2.2 experiment: cross-encoder rerank of the top N of the e5+SPLADE fusion (needs --dense-model)")
+    parser.add_argument("--chunk-size", type=int,
+                        help="V2.2-e experiment: target chunk size in characters (default 700); own collection, SPLADE recomputed")
     args = parser.parse_args(argv)
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if args.dataset:
         from . import datasets
         docs, queries = datasets.load(args.dataset, args.split, args.max_docs, args.allow_final_test)
-        corpus, doc_of = datasets.chunk_docs(docs), datasets.doc_of
+        chunk = None
+        if args.chunk_size:  # overlap/min/max scaled with the size (700 -> 50/100/1200)
+            chunk = {"chunk_size": args.chunk_size, "chunk_overlap": args.chunk_size // 14,
+                     "min_chunk_size": args.chunk_size * 3 // 20, "max_chunk_size": args.chunk_size * 3 // 2}
+        corpus, doc_of = datasets.chunk_docs(docs, chunk), datasets.doc_of
         config = {"dataset": args.dataset, "split": args.split, "max_docs": args.max_docs,
-                  "source_documents": len(docs), "chunking": datasets.CHUNK}
-        name = f"{args.dataset.replace('-', '_')}_{args.max_docs or 'all'}"
+                  "source_documents": len(docs), "chunking": chunk or datasets.CHUNK}
+        name = f"{args.dataset.replace('-', '_')}_{args.max_docs or 'all'}" + (f"_c{args.chunk_size}" if args.chunk_size else "")
     else:
         corpus, queries, doc_of = synthetic.CORPUS, synthetic.QUERIES, None
         config = {"profile": "smoke"}
@@ -137,7 +143,8 @@ def main(argv=None):
                 retriever = Bm25Baseline(f"rah_{name}_dense_{slug}_bm25", source=f"rah_{name}_dense_{slug}", env=env,
                                          language="french" if args.dataset == "miracl-fr" else "english")
             else:
-                retriever = QdrantBaseline(f"rah_{name}_dense_{slug}", sparse_from=f"rah_{name}_baseline", env=env)
+                retriever = QdrantBaseline(f"rah_{name}_dense_{slug}", env=env,
+                                           sparse_from=None if args.chunk_size else f"rah_{name}_baseline")
         else:
             retriever = QdrantBaseline(f"rah_{name}_baseline")
         have = retriever.existing_ids() if args.reuse_index else set()
