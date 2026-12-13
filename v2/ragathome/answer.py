@@ -23,6 +23,8 @@ QUOTA = [("multihop-rag", "inference_query", 20), ("multihop-rag", "comparison_q
          ("multihop-rag", "temporal_query", 20), ("multihop-rag", "null_query", 20), ("miracl-fr", None, 20)]
 TOP_CHUNKS = 5
 MAX_TOKENS = 300
+STRICT = ('Answer in one short sentence. If the question asks yes or no, begin with "Yes" or "No". '
+          'If the documents do not contain the answer, reply exactly: Insufficient information.')
 
 
 def norm(s):
@@ -54,6 +56,9 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--tier", choices=list(TIERS), required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--format", choices=["free", "strict"], default="free",
+                   help="V2.4-a3: strict appends a fixed answer-format instruction to the question (lib/ unchanged)")
+    p.add_argument("--only-multihop", action="store_true", help="V2.4-a3: skip MIRACL-FR questions")
     p.add_argument("--limit", type=int, help="smoke: first N questions of each dataset group")
     a = p.parse_args(argv)
     os.environ.update(RAH_LANG_WEIGHTS="fr=4", LLM_MODEL_QUICK="rag-quick", LLM_MODEL_DEFAULT="rag-default",
@@ -65,6 +70,8 @@ def main(argv=None):
     from .resources import DATA_DIR, ResourceMonitor, container_pid
 
     qs = sample()
+    if a.only_multihop:
+        qs = [(ds, q) for ds, q in qs if ds == "multihop-rag"]
     if a.limit:
         seen, keep = {}, []
         for ds, q in qs:
@@ -97,7 +104,8 @@ def main(argv=None):
                 ids = list(dict.fromkeys(ret[ds].search(q["text"], 20)))[:TOP_CHUNKS]
                 t1 = time.perf_counter()
                 chunks = [{"text": corpus[ds][c], "filename": datasets.doc_of(c), "source": datasets.doc_of(c)} for c in ids]
-                ans = generate_answer(q["text"], chunks, config={"citations": True, "num_predict": MAX_TOKENS,
+                ask = q["text"] + (" " + STRICT if a.format == "strict" else "")
+                ans = generate_answer(ask, chunks, config={"citations": True, "num_predict": MAX_TOKENS,
                                                                   "answer_lang": "fr" if ds == "miracl-fr" else "en"})
                 t2 = time.perf_counter()
                 body = (ans or "").split("\n\nSources:")[0]
@@ -129,7 +137,7 @@ def main(argv=None):
                "citation_in_evidence_precision": sum(r["cited_in_evidence"] for r in cit) / max(1, sum(len(r["valid_cited"]) for r in cit)),
                "invalid_citation_markers": sum(len(r["cited"]) - len(r["valid_cited"]) for r in ok),
                "resources": mon.summary, "config": {"top_chunks": TOP_CHUNKS, "max_tokens": MAX_TOKENS, "seed": SEED, "retrieval": "V2.2 reference (e5+SPLADE, fr dense weight 4)",
-                                                      "llm_timeout_s": 600, "ttft_measured": False}}
+                                                      "llm_timeout_s": 600, "ttft_measured": False, "format": a.format}}
     json.dump({"summary": summary, "rows": rows}, open(a.out, "w"), indent=1, ensure_ascii=False)
     print(json.dumps(summary, indent=1, ensure_ascii=False))
 
