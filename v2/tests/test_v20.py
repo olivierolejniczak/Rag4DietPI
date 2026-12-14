@@ -150,3 +150,11 @@ class BaselineGuardTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuditScoreTest(unittest.TestCase):
+    def test_rate_and_gate(self):
+        from ragathome import audit_score
+        self.assertEqual(audit_score.wilson(0, 0), None)
+        lo, hi = audit_score.wilson(19, 20)
+        self.assertTrue(lo < 0.95 < hi)
