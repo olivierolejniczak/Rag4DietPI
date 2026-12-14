@@ -95,6 +95,8 @@ def main(argv=None):
     parser.add_argument("--graph-per-seed", type=int, default=5)
     parser.add_argument("--rerank-top-n", type=int,
                         help="V2.2 experiment: cross-encoder rerank of the top N of the e5+SPLADE fusion (needs --dense-model)")
+    parser.add_argument("--variants", choices=["rewrite", "decompose"],
+                        help="V2.4-c experiment: query rewrites (c1) or sub-questions (c2) fused by RRF (needs --dense-weight)")
     parser.add_argument("--chunk-size", type=int,
                         help="V2.2-e experiment: target chunk size in characters (default 700); own collection, SPLADE recomputed")
     args = parser.parse_args(argv)
@@ -130,6 +132,9 @@ def main(argv=None):
             elif args.rerank_top_n:
                 from .rerank import Reranked
                 retriever = Reranked(f"rah_{name}_dense_{slug}", args.rerank_top_n, env=env)
+            elif args.variants:
+                from .rewrite import Rewritten
+                retriever = Rewritten(f"rah_{name}_dense_{slug}", args.dense_weight or 1.0, args.variants, env=env)
             elif args.dense_weight is not None:
                 from .weighted import WeightedRrf
                 retriever = WeightedRrf(f"rah_{name}_dense_{slug}", args.dense_weight, env=env)
