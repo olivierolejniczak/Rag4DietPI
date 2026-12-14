@@ -27,6 +27,11 @@ STRICT = ('Answer in one short sentence. If the question asks yes or no, begin w
           'If the documents do not contain the answer, reply exactly: Insufficient information.')
 
 
+CITE = ("Answer using only the numbered documents. After each sentence, cite the single document that supports it as [n]. "
+        "Do not group citations. If a document does not support a claim, do not write it. "
+        "If the documents do not contain the answer, reply exactly: Insufficient information.")
+
+
 def norm(s):
     return re.sub(r"[^a-z0-9 ]+", " ", s.lower()).split()
 
@@ -71,11 +76,12 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--tier", choices=list(TIERS), required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--format", choices=["free", "strict"], default="free",
+    p.add_argument("--format", choices=["free", "strict", "cite"], default="free",
                    help="V2.4-a3: strict appends a fixed answer-format instruction to the question (lib/ unchanged)")
     p.add_argument("--only-multihop", action="store_true", help="V2.4-a3: skip MIRACL-FR questions")
     p.add_argument("--limit", type=int, help="smoke: first N questions of each dataset group")
     p.add_argument("--audit", action="store_true", help="V2.5: 100 unused answerable MultiHop questions for the citation audit")
+    p.add_argument("--ids", help="V2.4-d: file with one question id per line (restricts the sample)")
     a = p.parse_args(argv)
     os.environ.update(RAH_LANG_WEIGHTS="fr=4", LLM_MODEL_QUICK="rag-quick", LLM_MODEL_DEFAULT="rag-default",
                       LLM_MODEL_DEEP="rag-deep", QUERY_MODE_ACTIVE=a.tier, LLM_TIMEOUT_DEFAULT="600")
@@ -86,6 +92,9 @@ def main(argv=None):
     from .resources import DATA_DIR, ResourceMonitor, container_pid
 
     qs = audit_sample() if a.audit else sample()
+    if a.ids:
+        keep = {l.strip() for l in open(a.ids) if l.strip()}
+        qs = [(ds, q) for ds, q in qs if q["id"] in keep]
     if a.only_multihop:
         qs = [(ds, q) for ds, q in qs if ds == "multihop-rag"]
     if a.limit:
@@ -120,7 +129,7 @@ def main(argv=None):
                 ids = list(dict.fromkeys(ret[ds].search(q["text"], 20)))[:TOP_CHUNKS]
                 t1 = time.perf_counter()
                 chunks = [{"text": corpus[ds][c], "filename": datasets.doc_of(c), "source": datasets.doc_of(c)} for c in ids]
-                ask = q["text"] + (" " + STRICT if a.format == "strict" else "")
+                ask = q["text"] + {"free": "", "strict": " " + STRICT, "cite": " " + CITE}[a.format]
                 ans = generate_answer(ask, chunks, config={"citations": True, "num_predict": MAX_TOKENS,
                                                                   "answer_lang": "fr" if ds == "miracl-fr" else "en"})
                 t2 = time.perf_counter()
