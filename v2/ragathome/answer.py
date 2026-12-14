@@ -38,6 +38,21 @@ def exact(gold, answer):
     return any(a[i:i + len(g)] == g for i in range(len(a) - len(g) + 1)) if g else False
 
 
+AUDIT_SEED = "audit-v25-gen-20261214"
+AUDIT_QUOTA = [("inference_query", 34), ("comparison_query", 33), ("temporal_query", 33)]
+
+
+def audit_sample(used_path="results/answer/v24a-default.jsonl"):
+    """V2.5 citation audit: 100 answerable MultiHop validation questions never used by V2.4-a (same ids excluded)."""
+    used = {json.loads(l)["id"] for l in open(used_path)}
+    _, queries = datasets.load("multihop-rag", "validation", None, False)
+    out = []
+    for case, n in AUDIT_QUOTA:
+        pool = sorted((q for q in queries if q["case"] == case and q["relevant"] and q["id"] not in used), key=lambda q: q["id"])
+        out += [("multihop-rag", q) for q in random.Random(f"{AUDIT_SEED}{case}").sample(pool, n)]
+    return out
+
+
 def sample():
     """[(dataset, query)] deterministic; ids go to the output."""
     out = []
@@ -60,6 +75,7 @@ def main(argv=None):
                    help="V2.4-a3: strict appends a fixed answer-format instruction to the question (lib/ unchanged)")
     p.add_argument("--only-multihop", action="store_true", help="V2.4-a3: skip MIRACL-FR questions")
     p.add_argument("--limit", type=int, help="smoke: first N questions of each dataset group")
+    p.add_argument("--audit", action="store_true", help="V2.5: 100 unused answerable MultiHop questions for the citation audit")
     a = p.parse_args(argv)
     os.environ.update(RAH_LANG_WEIGHTS="fr=4", LLM_MODEL_QUICK="rag-quick", LLM_MODEL_DEFAULT="rag-default",
                       LLM_MODEL_DEEP="rag-deep", QUERY_MODE_ACTIVE=a.tier, LLM_TIMEOUT_DEFAULT="600")
@@ -69,7 +85,7 @@ def main(argv=None):
     from .weighted import WeightedRrf
     from .resources import DATA_DIR, ResourceMonitor, container_pid
 
-    qs = sample()
+    qs = audit_sample() if a.audit else sample()
     if a.only_multihop:
         qs = [(ds, q) for ds, q in qs if ds == "multihop-rag"]
     if a.limit:
