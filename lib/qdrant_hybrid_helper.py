@@ -61,6 +61,14 @@ def delete_collection(collection_name):
         return True
     return delete_collection_http(config["host"], collection_name)
 
+def _int8_quantization_client():
+    """V2.3-a (opt-in): RAH_QUANTIZE=int8 -> scalar INT8 quantization (quantile 0.99, in RAM); unset = none."""
+    if os.environ.get("RAH_QUANTIZE", "").lower() != "int8":
+        return None
+    from qdrant_client import models
+    return models.ScalarQuantization(scalar=models.ScalarQuantizationConfig(
+        type=models.ScalarType.INT8, quantile=0.99, always_ram=True))
+
 def ensure_hybrid_collection_client(collection_name, dimension, dense_name, sparse_name):
     """Create collection with named vectors using QdrantClient
     
@@ -97,6 +105,7 @@ def ensure_hybrid_collection_client(collection_name, dimension, dense_name, spar
             sparse_vectors_config={
                 sparse_name: SparseVectorParams(),
             },
+            quantization_config=_int8_quantization_client(),
         )
         return True
         
@@ -125,6 +134,8 @@ def ensure_hybrid_collection_http(qdrant_host, collection_name, dimension, dense
             sparse_name: {}
         }
     }
+    if os.environ.get("RAH_QUANTIZE", "").lower() == "int8":
+        payload["quantization_config"] = {"scalar": {"type": "int8", "quantile": 0.99, "always_ram": True}}
     resp = requests.put(url, json=payload, timeout=30)
     return resp.status_code == 200
 

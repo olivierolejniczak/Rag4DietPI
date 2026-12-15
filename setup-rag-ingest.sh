@@ -717,7 +717,8 @@ def get_embedding(text, model_name=None):
         _model_name = model_name
     
     # Generate embedding
-    embeddings = list(_model.embed([text]))
+    _q = os.environ.get("RAH_QUERY_PREFIX", "")  # e5-style prefix; idempotent so callers that already add it are unchanged
+    embeddings = list(_model.embed([_q + text if _q and not text.startswith(_q) else text]))
     return embeddings[0].tolist()
 
 def get_embeddings_batch(texts, model_name=None, batch_size=32):
@@ -742,7 +743,8 @@ def get_embeddings_batch(texts, model_name=None, batch_size=32):
         _model = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
         _model_name = model_name
     
-    embeddings = list(_model.embed(texts, batch_size=batch_size))
+    _p = os.environ.get("RAH_PASSAGE_PREFIX", "")
+    embeddings = list(_model.embed([_p + t if _p and not t.startswith(_p) else t for t in texts], batch_size=batch_size))
     return [e.tolist() for e in embeddings]
 
 def get_embedding_dimension(model_name=None):
@@ -754,6 +756,7 @@ def get_embedding_dimension(model_name=None):
         "BAAI/bge-small-en-v1.5": 384,
         "BAAI/bge-base-en-v1.5": 768,
         "BAAI/bge-large-en-v1.5": 1024,
+        "intfloat/multilingual-e5-large": 1024,
     }
     return dimensions.get(model_name, 768)
 EOFPY
@@ -1771,6 +1774,14 @@ def delete_collection(collection_name):
         return True
     return delete_collection_http(config["host"], collection_name)
 
+def _int8_quantization_client():
+    """V2.3-a (opt-in): RAH_QUANTIZE=int8 -> scalar INT8 quantization (quantile 0.99, in RAM); unset = none."""
+    if os.environ.get("RAH_QUANTIZE", "").lower() != "int8":
+        return None
+    from qdrant_client import models
+    return models.ScalarQuantization(scalar=models.ScalarQuantizationConfig(
+        type=models.ScalarType.INT8, quantile=0.99, always_ram=True))
+
 def ensure_hybrid_collection_client(collection_name, dimension, dense_name, sparse_name):
     """Create collection with named vectors using QdrantClient
     
@@ -1807,6 +1818,7 @@ def ensure_hybrid_collection_client(collection_name, dimension, dense_name, spar
             sparse_vectors_config={
                 sparse_name: SparseVectorParams(),
             },
+            quantization_config=_int8_quantization_client(),
         )
         return True
         
@@ -1835,6 +1847,8 @@ def ensure_hybrid_collection_http(qdrant_host, collection_name, dimension, dense
             sparse_name: {}
         }
     }
+    if os.environ.get("RAH_QUANTIZE", "").lower() == "int8":
+        payload["quantization_config"] = {"scalar": {"type": "int8", "quantile": 0.99, "always_ram": True}}
     resp = requests.put(url, json=payload, timeout=30)
     return resp.status_code == 200
 

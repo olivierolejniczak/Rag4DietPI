@@ -36,7 +36,8 @@ def get_embedding(text, model_name=None):
         _model_name = model_name
     
     # Generate embedding
-    embeddings = list(_model.embed([text]))
+    _q = os.environ.get("RAH_QUERY_PREFIX", "")  # e5-style prefix; idempotent so callers that already add it are unchanged
+    embeddings = list(_model.embed([_q + text if _q and not text.startswith(_q) else text]))
     return embeddings[0].tolist()
 
 def get_embeddings_batch(texts, model_name=None, batch_size=32):
@@ -61,7 +62,8 @@ def get_embeddings_batch(texts, model_name=None, batch_size=32):
         _model = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
         _model_name = model_name
     
-    embeddings = list(_model.embed(texts, batch_size=batch_size))
+    _p = os.environ.get("RAH_PASSAGE_PREFIX", "")
+    embeddings = list(_model.embed([_p + t if _p and not t.startswith(_p) else t for t in texts], batch_size=batch_size))
     return [e.tolist() for e in embeddings]
 
 def get_embedding_dimension(model_name=None):
@@ -73,5 +75,6 @@ def get_embedding_dimension(model_name=None):
         "BAAI/bge-small-en-v1.5": 384,
         "BAAI/bge-base-en-v1.5": 768,
         "BAAI/bge-large-en-v1.5": 1024,
+        "intfloat/multilingual-e5-large": 1024,
     }
     return dimensions.get(model_name, 768)

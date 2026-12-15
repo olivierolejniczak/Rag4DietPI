@@ -75,6 +75,36 @@ def _is_client_available():
     except ImportError:
         return False
 
+def _lang_dense_weight(query):
+    """V2.2-c (opt-in): dense weight for the query language from RAH_LANG_WEIGHTS (e.g. "fr=4"); None = feature off."""
+    spec = os.environ.get("RAH_LANG_WEIGHTS", "")
+    if not spec:
+        return None
+    weights = {k: float(v) for k, v in (kv.split("=") for kv in spec.split(",") if kv)}
+    try:
+        from langdetect import DetectorFactory, detect
+        DetectorFactory.seed = 0
+        lang = detect(query)
+    except Exception:
+        return None
+    return weights.get(lang)
+
+def _weighted_rrf(client, models, collection_name, config, dense_vector, sparse_vector, top_k, w_dense):
+    """Weighted RRF of the dense and sparse routes (k=1, ranks from 1, as in the V2 harness)."""
+    from types import SimpleNamespace
+    routes = (
+        (dense_vector, config["dense_name"], w_dense),
+        (models.SparseVector(indices=sparse_vector["indices"], values=sparse_vector["values"]), config["sparse_name"], 1.0),
+    )
+    score, pts = {}, {}
+    for q, using, w in routes:
+        res = client.query_points(collection_name=collection_name, query=q, using=using, limit=top_k * 2, with_payload=True).points
+        for r, p in enumerate(res):
+            score[p.id] = score.get(p.id, 0.0) + w / (2 + r)
+            pts[p.id] = p
+    best = sorted(score.items(), key=lambda t: -t[1])[:top_k]
+    return SimpleNamespace(points=[SimpleNamespace(id=i, score=sc, payload=pts[i].payload) for i, sc in best])
+
 def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
     """Native Qdrant hybrid search using QdrantClient with prefetch + RRF"""
     config = _get_hybrid_config()
@@ -140,14 +170,19 @@ def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
                 print(f"  [HYBRID] Sparse unavailable, dense-only search")
         
         # Execute hybrid query with RRF fusion
-        results = client.query_points(
-            collection_name=collection_name,
-            prefetch=prefetch,
-            query=models.FusionQuery(fusion=models.Fusion.RRF),
-            limit=top_k,
-            with_payload=True,
-        )
-        
+        lang_w = _lang_dense_weight(query) if sparse_vector else None
+        if lang_w is not None:
+            # RAH_LANG_WEIGHTS (V2.2-c, opt-in): client-side weighted RRF, one query per route
+            results = _weighted_rrf(client, models, collection_name, config, dense_vector, sparse_vector, top_k, lang_w)
+        else:
+            results = client.query_points(
+                collection_name=collection_name,
+                prefetch=prefetch,
+                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                limit=top_k,
+                with_payload=True,
+            )
+
         # Format results
         formatted = []
         for point in results.points:
@@ -165,6 +200,9 @@ def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
                     "page_number": payload.get("page_number"),
                     "parser": payload.get("parser", "unknown"),
                     "sparse_model": payload.get("sparse_model", ""),
+                    "parent_id": payload.get("parent_id"),
+                    "parent_text": payload.get("parent_text"),
+                    "section_path": payload.get("section_path"),
                 })
         
         if debug:
@@ -258,6 +296,9 @@ def _hybrid_search_http(query, top_k=5, hyde_embedding=None, collection=None):
                     "page_number": payload.get("page_number"),
                     "parser": payload.get("parser", "unknown"),
                     "sparse_model": payload.get("sparse_model", ""),
+                    "parent_id": payload.get("parent_id"),
+                    "parent_text": payload.get("parent_text"),
+                    "section_path": payload.get("section_path"),
                 })
         
         if debug:
