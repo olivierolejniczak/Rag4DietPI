@@ -11,6 +11,41 @@ os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
 
 import table_structure
 
+def sanitize_fs_text(value):
+    """Convert surrogate-escaped raw filename bytes to readable Unicode.
+
+    Linux surfaces non-UTF-8 filename bytes (common on imported Windows/
+    Windows-1252 trees) as U+DC80..U+DCFF surrogates. Strict UTF-8 encoding of
+    such strings fails in Unstructured element hashing, JSON payloads and
+    Qdrant. Decode each escaped byte via cp1252 (latin-1 fallback)."""
+    if not any(0xDC80 <= ord(c) <= 0xDCFF for c in value):
+        return value
+    out = []
+    for ch in value:
+        code = ord(ch)
+        if 0xDC80 <= code <= 0xDCFF:
+            raw = bytes([code - 0xDC00])
+            try:
+                out.append(raw.decode("cp1252"))
+            except UnicodeDecodeError:
+                out.append(raw.decode("latin-1"))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+def _safe_parse_source(file_path):
+    """Return (path_for_parser, temp_dir_or_None).
+
+    Unstructured encodes element metadata (including the filename) as strict
+    UTF-8; a path containing surrogates crashes its element hashing. Parse a
+    copy with a sanitized basename instead (same extension, same bytes)."""
+    if not any(0xDC80 <= ord(c) <= 0xDCFF for c in file_path):
+        return file_path, None
+    tmp_dir = tempfile.mkdtemp(prefix="ingest_src_")
+    tmp_path = os.path.join(tmp_dir, sanitize_fs_text(os.path.basename(file_path)))
+    shutil.copy2(file_path, tmp_path)
+    return tmp_path, tmp_dir
+
 def parse_csv_with_headers(file_path, ext=".csv"):
     """Parse CSV/TSV file, prepending column headers to each row for context
     
@@ -62,7 +97,7 @@ def parse_csv_with_headers(file_path, ext=".csv"):
         return "", {"error": "Could not read CSV headers"}
     
     # Build text with headers prepended to each row
-    filename = os.path.basename(file_path)
+    filename = sanitize_fs_text(os.path.basename(file_path))
     text_parts = []
     
     # Add file context header
@@ -148,7 +183,7 @@ def parse_document(file_path, strategy="auto", ocr_languages="eng+fra"):
         
         # Return directly for plain text files
         metadata = {
-            "filename": os.path.basename(file_path),
+            "filename": sanitize_fs_text(os.path.basename(file_path)),
             "parser": "unstructured",
             "encoding": used_encoding,
             "element_count": 1,
@@ -161,26 +196,30 @@ def parse_document(file_path, strategy="auto", ocr_languages="eng+fra"):
     # glob.glob() internally. Paths containing "[...]" (e.g. a "[MAISONS]" folder) get
     # interpreted as a glob character class, match nothing, and crash with
     # "'PosixPath' object is not iterable". Convert with soffice first to sidestep pypandoc.
-    partition_path = file_path
+    partition_path, source_temp_dir = _safe_parse_source(file_path)
     odt_temp_dir = None
     if ext == ".odt":
         odt_temp_dir = tempfile.mkdtemp(prefix="odt_convert_")
         try:
             subprocess.run(
-                ["soffice", "--headless", "--convert-to", "docx", "--outdir", odt_temp_dir, file_path],
+                ["soffice", "--headless", "--convert-to", "docx", "--outdir", odt_temp_dir, partition_path],
                 capture_output=True, timeout=60, check=True,
             )
             converted = os.path.join(
-                odt_temp_dir, os.path.splitext(os.path.basename(file_path))[0] + ".docx"
+                odt_temp_dir, os.path.splitext(os.path.basename(partition_path))[0] + ".docx"
             )
             if os.path.exists(converted):
                 partition_path = converted
             else:
                 shutil.rmtree(odt_temp_dir, ignore_errors=True)
-                return "", {"error": "soffice did not produce a .docx from the .odt file", "filename": os.path.basename(file_path)}
+                if source_temp_dir:
+                    shutil.rmtree(source_temp_dir, ignore_errors=True)
+                return "", {"error": "soffice did not produce a .docx from the .odt file", "filename": sanitize_fs_text(os.path.basename(file_path))}
         except Exception as e:
             shutil.rmtree(odt_temp_dir, ignore_errors=True)
-            return "", {"error": f"soffice odt conversion failed: {e}", "filename": os.path.basename(file_path)}
+            if source_temp_dir:
+                shutil.rmtree(source_temp_dir, ignore_errors=True)
+            return "", {"error": f"soffice odt conversion failed: {e}", "filename": sanitize_fs_text(os.path.basename(file_path))}
 
     try:
         # tables: guarded hi_res + table-structure-inference pass, only for
@@ -212,7 +251,7 @@ def parse_document(file_path, strategy="auto", ocr_languages="eng+fra"):
         # Extract text and metadata
         text_parts = []
         metadata = {
-            "filename": os.path.basename(file_path),
+            "filename": sanitize_fs_text(os.path.basename(file_path)),
             "parser": "unstructured",
             "element_count": len(elements),
             "element_types": {},
@@ -282,10 +321,12 @@ def parse_document(file_path, strategy="auto", ocr_languages="eng+fra"):
         return result_text, metadata
 
     except Exception as e:
-        return "", {"error": str(e), "filename": os.path.basename(file_path)}
+        return "", {"error": str(e), "filename": sanitize_fs_text(os.path.basename(file_path))}
     finally:
         if odt_temp_dir:
             shutil.rmtree(odt_temp_dir, ignore_errors=True)
+        if source_temp_dir:
+            shutil.rmtree(source_temp_dir, ignore_errors=True)
 
 def get_supported_extensions():
     """Return list of supported file extensions"""

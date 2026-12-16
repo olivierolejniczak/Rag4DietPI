@@ -28,7 +28,7 @@ os.environ.setdefault("UNSTRUCTURED_USE_GPU", "false")
 # Add lib to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from unstructured_parser import parse_document, get_supported_extensions
+from unstructured_parser import parse_document, get_supported_extensions, sanitize_fs_text
 from smart_chunker import smart_chunk, smart_chunk_paginated
 from embedding_helper import get_embedding, get_embeddings_batch, get_embedding_dimension
 
@@ -123,7 +123,7 @@ def mark_file_processed(file_path, metadata, tracking_dir=".ingest_tracking"):
     track_file = os.path.join(tracking_dir, f"{file_hash}.json")
     with open(track_file, 'w') as f:
         json.dump({
-            "file": file_path,
+            "file": sanitize_fs_text(file_path),
             "hash": file_hash,
             "processed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "metadata": metadata,
@@ -145,7 +145,8 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     Returns:
         dict: Ingestion result
     """
-    filename = os.path.basename(file_path)
+    filename = sanitize_fs_text(os.path.basename(file_path))
+    file_path_display = sanitize_fs_text(file_path)
     sparse_enabled = os.environ.get("SPARSE_EMBED_ENABLED", "true").lower() == "true"
 
     # title: path relative to the documents root, when resolvable - carries
@@ -156,6 +157,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     rel_path = os.path.relpath(os.path.abspath(file_path), os.path.abspath(docs_root))
     if rel_path.startswith(".."):
         rel_path = filename
+    rel_path = sanitize_fs_text(rel_path)
 
     # Check if already processed
     if not force and is_file_processed(file_path):
@@ -270,7 +272,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     # leaves headroom for the +chunk_index offset below while making cross-file
     # id collisions negligible. The old 8-hex/32-bit id collided within tens of
     # thousands of files (two files could silently overwrite each other's points).
-    base_id = int(hashlib.md5(file_path.encode()).hexdigest()[:15], 16)
+    base_id = int(hashlib.md5(file_path_display.encode("utf-8")).hexdigest()[:15], 16)
     
     if sparse_enabled and sparse_embeddings:
         # Hybrid points with named vectors (hybrid)
@@ -284,7 +286,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
                 "payload": {
                     "text": chunk["text"],
                     "filename": filename,
-                    "filepath": file_path,
+                    "filepath": file_path_display,
                     "chunk_index": i,
                     "chunk_type": chunk.get("type", "unknown"),
                     "char_count": chunk.get("char_count", len(chunk["text"])),
@@ -310,7 +312,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
                 "payload": {
                     "text": chunk["text"],
                     "filename": filename,
-                    "filepath": file_path,
+                    "filepath": file_path_display,
                     "chunk_index": i,
                     "chunk_type": chunk.get("type", "unknown"),
                     "char_count": chunk.get("char_count", len(chunk["text"])),
@@ -331,7 +333,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     # Remove any stale chunks left over from a previous, longer version of this
     # file. Re-ingesting a shortened document overwrites indices 0..N-1 by id
     # but would otherwise orphan the old tail (index >= N).
-    delete_orphan_chunks(collection_name, file_path, len(chunks))
+    delete_orphan_chunks(collection_name, file_path_display, len(chunks))
 
     # Mark as processed
     mark_file_processed(file_path, {
@@ -344,7 +346,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     
     # dedup: Mark document content as ingested for dedup
     if doc_dedup_enabled:
-        mark_doc_ingested(text, filename, file_path)
+        mark_doc_ingested(text, filename, file_path_display)
     
     return {
         "status": "success",
@@ -400,7 +402,7 @@ def ingest_directory(docs_dir, qdrant_host, collection_name, chunk_size=500,
     print("")
 
     for i, file_path in enumerate(files, 1):
-        filename = os.path.basename(file_path)
+        filename = sanitize_fs_text(os.path.basename(file_path))
         file_collection = collection_for_path(file_path, collection_root, collection_name)
 
         # Always show progress line with flush

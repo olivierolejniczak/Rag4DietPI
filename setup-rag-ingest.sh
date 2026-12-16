@@ -41,6 +41,41 @@ os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
 
 import table_structure
 
+def sanitize_fs_text(value):
+    """Convert surrogate-escaped raw filename bytes to readable Unicode.
+
+    Linux surfaces non-UTF-8 filename bytes (common on imported Windows/
+    Windows-1252 trees) as U+DC80..U+DCFF surrogates. Strict UTF-8 encoding of
+    such strings fails in Unstructured element hashing, JSON payloads and
+    Qdrant. Decode each escaped byte via cp1252 (latin-1 fallback)."""
+    if not any(0xDC80 <= ord(c) <= 0xDCFF for c in value):
+        return value
+    out = []
+    for ch in value:
+        code = ord(ch)
+        if 0xDC80 <= code <= 0xDCFF:
+            raw = bytes([code - 0xDC00])
+            try:
+                out.append(raw.decode("cp1252"))
+            except UnicodeDecodeError:
+                out.append(raw.decode("latin-1"))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+def _safe_parse_source(file_path):
+    """Return (path_for_parser, temp_dir_or_None).
+
+    Unstructured encodes element metadata (including the filename) as strict
+    UTF-8; a path containing surrogates crashes its element hashing. Parse a
+    copy with a sanitized basename instead (same extension, same bytes)."""
+    if not any(0xDC80 <= ord(c) <= 0xDCFF for c in file_path):
+        return file_path, None
+    tmp_dir = tempfile.mkdtemp(prefix="ingest_src_")
+    tmp_path = os.path.join(tmp_dir, sanitize_fs_text(os.path.basename(file_path)))
+    shutil.copy2(file_path, tmp_path)
+    return tmp_path, tmp_dir
+
 def parse_csv_with_headers(file_path, ext=".csv"):
     """Parse CSV/TSV file, prepending column headers to each row for context
     
@@ -92,7 +127,7 @@ def parse_csv_with_headers(file_path, ext=".csv"):
         return "", {"error": "Could not read CSV headers"}
     
     # Build text with headers prepended to each row
-    filename = os.path.basename(file_path)
+    filename = sanitize_fs_text(os.path.basename(file_path))
     text_parts = []
     
     # Add file context header
@@ -178,7 +213,7 @@ def parse_document(file_path, strategy="auto", ocr_languages="eng+fra"):
         
         # Return directly for plain text files
         metadata = {
-            "filename": os.path.basename(file_path),
+            "filename": sanitize_fs_text(os.path.basename(file_path)),
             "parser": "unstructured",
             "encoding": used_encoding,
             "element_count": 1,
@@ -191,26 +226,30 @@ def parse_document(file_path, strategy="auto", ocr_languages="eng+fra"):
     # glob.glob() internally. Paths containing "[...]" (e.g. a "[MAISONS]" folder) get
     # interpreted as a glob character class, match nothing, and crash with
     # "'PosixPath' object is not iterable". Convert with soffice first to sidestep pypandoc.
-    partition_path = file_path
+    partition_path, source_temp_dir = _safe_parse_source(file_path)
     odt_temp_dir = None
     if ext == ".odt":
         odt_temp_dir = tempfile.mkdtemp(prefix="odt_convert_")
         try:
             subprocess.run(
-                ["soffice", "--headless", "--convert-to", "docx", "--outdir", odt_temp_dir, file_path],
+                ["soffice", "--headless", "--convert-to", "docx", "--outdir", odt_temp_dir, partition_path],
                 capture_output=True, timeout=60, check=True,
             )
             converted = os.path.join(
-                odt_temp_dir, os.path.splitext(os.path.basename(file_path))[0] + ".docx"
+                odt_temp_dir, os.path.splitext(os.path.basename(partition_path))[0] + ".docx"
             )
             if os.path.exists(converted):
                 partition_path = converted
             else:
                 shutil.rmtree(odt_temp_dir, ignore_errors=True)
-                return "", {"error": "soffice did not produce a .docx from the .odt file", "filename": os.path.basename(file_path)}
+                if source_temp_dir:
+                    shutil.rmtree(source_temp_dir, ignore_errors=True)
+                return "", {"error": "soffice did not produce a .docx from the .odt file", "filename": sanitize_fs_text(os.path.basename(file_path))}
         except Exception as e:
             shutil.rmtree(odt_temp_dir, ignore_errors=True)
-            return "", {"error": f"soffice odt conversion failed: {e}", "filename": os.path.basename(file_path)}
+            if source_temp_dir:
+                shutil.rmtree(source_temp_dir, ignore_errors=True)
+            return "", {"error": f"soffice odt conversion failed: {e}", "filename": sanitize_fs_text(os.path.basename(file_path))}
 
     try:
         # tables: guarded hi_res + table-structure-inference pass, only for
@@ -242,7 +281,7 @@ def parse_document(file_path, strategy="auto", ocr_languages="eng+fra"):
         # Extract text and metadata
         text_parts = []
         metadata = {
-            "filename": os.path.basename(file_path),
+            "filename": sanitize_fs_text(os.path.basename(file_path)),
             "parser": "unstructured",
             "element_count": len(elements),
             "element_types": {},
@@ -312,10 +351,12 @@ def parse_document(file_path, strategy="auto", ocr_languages="eng+fra"):
         return result_text, metadata
 
     except Exception as e:
-        return "", {"error": str(e), "filename": os.path.basename(file_path)}
+        return "", {"error": str(e), "filename": sanitize_fs_text(os.path.basename(file_path))}
     finally:
         if odt_temp_dir:
             shutil.rmtree(odt_temp_dir, ignore_errors=True)
+        if source_temp_dir:
+            shutil.rmtree(source_temp_dir, ignore_errors=True)
 
 def get_supported_extensions():
     """Return list of supported file extensions"""
@@ -3596,7 +3637,7 @@ os.environ.setdefault("UNSTRUCTURED_USE_GPU", "false")
 # Add lib to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from unstructured_parser import parse_document, get_supported_extensions
+from unstructured_parser import parse_document, get_supported_extensions, sanitize_fs_text
 from smart_chunker import smart_chunk, smart_chunk_paginated
 from embedding_helper import get_embedding, get_embeddings_batch, get_embedding_dimension
 
@@ -3670,9 +3711,6 @@ def _int_env(key, default):
 def page_aligned_chunking_enabled():
     return os.environ.get("PAGE_ALIGNED_CHUNKING_ENABLED", "false").lower() == "true"
 
-def parent_chunking_enabled():
-    return os.environ.get("PARENT_CHUNKING_ENABLED", "false").lower() == "true"
-
 def get_file_hash(file_path):
     """Calculate MD5 hash of file"""
     hasher = hashlib.md5()
@@ -3694,7 +3732,7 @@ def mark_file_processed(file_path, metadata, tracking_dir=".ingest_tracking"):
     track_file = os.path.join(tracking_dir, f"{file_hash}.json")
     with open(track_file, 'w') as f:
         json.dump({
-            "file": file_path,
+            "file": sanitize_fs_text(file_path),
             "hash": file_hash,
             "processed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "metadata": metadata,
@@ -3716,7 +3754,8 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     Returns:
         dict: Ingestion result
     """
-    filename = os.path.basename(file_path)
+    filename = sanitize_fs_text(os.path.basename(file_path))
+    file_path_display = sanitize_fs_text(file_path)
     sparse_enabled = os.environ.get("SPARSE_EMBED_ENABLED", "true").lower() == "true"
 
     # title: path relative to the documents root, when resolvable - carries
@@ -3727,6 +3766,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     rel_path = os.path.relpath(os.path.abspath(file_path), os.path.abspath(docs_root))
     if rel_path.startswith(".."):
         rel_path = filename
+    rel_path = sanitize_fs_text(rel_path)
 
     # Check if already processed
     if not force and is_file_processed(file_path):
@@ -3770,8 +3810,6 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
         chunk_overlap=chunk_overlap,
         min_chunk_size=_int_env("MIN_CHUNK_SIZE", 100),
         max_chunk_size=_int_env("MAX_CHUNK_SIZE", 1200),
-        enable_parents=parent_chunking_enabled(),
-        parent_max_chars=_int_env("PARENT_MAX_CHARS", 4000),
     )
     
     if not chunks:
@@ -3843,7 +3881,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     # leaves headroom for the +chunk_index offset below while making cross-file
     # id collisions negligible. The old 8-hex/32-bit id collided within tens of
     # thousands of files (two files could silently overwrite each other's points).
-    base_id = int(hashlib.md5(file_path.encode()).hexdigest()[:15], 16)
+    base_id = int(hashlib.md5(file_path_display.encode("utf-8")).hexdigest()[:15], 16)
     
     if sparse_enabled and sparse_embeddings:
         # Hybrid points with named vectors (hybrid)
@@ -3857,7 +3895,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
                 "payload": {
                     "text": chunk["text"],
                     "filename": filename,
-                    "filepath": file_path,
+                    "filepath": file_path_display,
                     "chunk_index": i,
                     "chunk_type": chunk.get("type", "unknown"),
                     "char_count": chunk.get("char_count", len(chunk["text"])),
@@ -3866,13 +3904,10 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
                     "context": chunk.get("context") or None,
                     "raptor_layer": chunk.get("raptor_layer"),
                     "page_number": chunk.get("page_number"),
-                    "parent_id": chunk.get("parent_id"),
-                    "parent_text": chunk.get("parent_text"),
-                    "section_path": chunk.get("section_path"),
                     "ingested_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
             })
-
+        
         batch_size = _int_env("QDRANT_BATCH_SIZE", 100)
         success = upload_hybrid_points(collection_name, points, batch_size)
     else:
@@ -3886,7 +3921,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
                 "payload": {
                     "text": chunk["text"],
                     "filename": filename,
-                    "filepath": file_path,
+                    "filepath": file_path_display,
                     "chunk_index": i,
                     "chunk_type": chunk.get("type", "unknown"),
                     "char_count": chunk.get("char_count", len(chunk["text"])),
@@ -3894,9 +3929,6 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
                     "context": chunk.get("context") or None,
                     "raptor_layer": chunk.get("raptor_layer"),
                     "page_number": chunk.get("page_number"),
-                    "parent_id": chunk.get("parent_id"),
-                    "parent_text": chunk.get("parent_text"),
-                    "section_path": chunk.get("section_path"),
                     "ingested_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
             })
@@ -3910,7 +3942,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     # Remove any stale chunks left over from a previous, longer version of this
     # file. Re-ingesting a shortened document overwrites indices 0..N-1 by id
     # but would otherwise orphan the old tail (index >= N).
-    delete_orphan_chunks(collection_name, file_path, len(chunks))
+    delete_orphan_chunks(collection_name, file_path_display, len(chunks))
 
     # Mark as processed
     mark_file_processed(file_path, {
@@ -3923,7 +3955,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     
     # dedup: Mark document content as ingested for dedup
     if doc_dedup_enabled:
-        mark_doc_ingested(text, filename, file_path)
+        mark_doc_ingested(text, filename, file_path_display)
     
     return {
         "status": "success",
@@ -3979,7 +4011,7 @@ def ingest_directory(docs_dir, qdrant_host, collection_name, chunk_size=500,
     print("")
 
     for i, file_path in enumerate(files, 1):
-        filename = os.path.basename(file_path)
+        filename = sanitize_fs_text(os.path.basename(file_path))
         file_collection = collection_for_path(file_path, collection_root, collection_name)
 
         # Always show progress line with flush
