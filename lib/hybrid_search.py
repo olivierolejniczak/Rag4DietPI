@@ -391,10 +391,13 @@ def hybrid_search_all_collections(query, top_k=5, alpha=0.5, hyde_embedding=None
     if debug:
         print(f"  [HYBRID] Fanning out across collections: {', '.join(collections)}")
 
+    # Fetch a wider pool per collection so the cross-encoder can promote a
+    # chunk that has a low RRF rank inside its own collection.
+    pool_k = max(top_k * 3, 10)
     merged = []
     for name in collections:
         try:
-            results = hybrid_search(query, top_k, alpha, hyde_embedding, collection=name)
+            results = hybrid_search(query, pool_k, alpha, hyde_embedding, collection=name)
         except Exception as e:
             if debug:
                 print(f"  [HYBRID] Skipping collection {name}: {e}")
@@ -404,9 +407,25 @@ def hybrid_search_all_collections(query, top_k=5, alpha=0.5, hyde_embedding=None
         merged.extend(results or [])
 
     merged.sort(key=lambda r: r.get("rrf_score", 0), reverse=True)
+    merged_count = len(merged)
+
+    # Fan-out RRF scores come from separate collections, so a sparse-only hit
+    # in one collection can tie with a relevant hit in another. Re-score the
+    # merged candidates with the cross-encoder so the best evidence wins
+    # before keeping top_k. Falls back to RRF order if the reranker is not
+    # available (or the gate reranker is disabled).
+    if merged and os.environ.get("ADAPTIVE_GATE_RERANK_ENABLED", "true").lower() == "true":
+        try:
+            from post_retrieval import rerank_chunks
+            reranked = rerank_chunks(query, merged, top_k=top_k)
+            if reranked:
+                merged = reranked
+        except Exception as e:
+            if debug:
+                print(f"  [HYBRID] Fan-out rerank skipped: {e}")
 
     if debug:
-        print(f"  [HYBRID] Merged {len(merged)} results across {len(collections)} collection(s), keeping top {top_k}")
+        print(f"  [HYBRID] Merged {merged_count} results across {len(collections)} collection(s), keeping top {top_k}")
 
     return merged[:top_k]
 
