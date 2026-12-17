@@ -9,6 +9,8 @@ import datetime
 import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -185,19 +187,176 @@ def check_extraction(out=OUT):
             "failed": [r["file"] for r in rows if not r["ok"]]}
 
 
+def _answer_tokens(text):
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).split()
+
+
+def answer_contains(answer, expected):
+    """True when the expected answer tokens appear as a contiguous run (punctuation/case ignored)."""
+    hay, needle = _answer_tokens(answer), _answer_tokens(expected)
+    if not needle or len(needle) > len(hay):
+        return False
+    return any(hay[i:i + len(needle)] == needle for i in range(len(hay) - len(needle) + 1))
+
+
+def check_queries(docs_dir, qdrant_host=None, collection=None, llm_tier="default"):
+    """Ingest the synthetic files into a throwaway V2 collection, then run each
+    QUERIES item through production hybrid retrieval and answer generation."""
+    import requests
+    from . import baseline
+    if qdrant_host is None:
+        qdrant_host = os.environ.get("QDRANT_HOST_V2", "http://127.0.0.1:6433")
+    if not collection:
+        collection = "rah_synthfiles_" + secrets.token_hex(3)
+    if not collection.startswith("rah_"):
+        raise ValueError("synthfiles collection must be prefixed rah_")
+    host = qdrant_host.rstrip("/")
+    if host.endswith(":6333"):
+        raise ValueError("refusing to use the production Qdrant port 6333")
+    cache_dir = baseline.DEFAULT_CACHE
+    if not os.path.isdir(cache_dir):
+        cache_dir = os.environ.get("FASTEMBED_CACHE_DIR", cache_dir)
+
+    root = tempfile.mkdtemp(prefix="rah_synthfiles_")
+    cache_root = os.path.join(root, "cache")
+    os.makedirs(os.path.join(cache_root, "queries"))
+    env = dict(baseline.BASELINE_ENV)
+    env.update({
+        "QDRANT_HOST": host,
+        "COLLECTION_NAME": collection,
+        "FASTEMBED_MODEL": "intfloat/multilingual-e5-large",
+        "EMBEDDING_DIMENSION": "1024",
+        "RAH_QUERY_PREFIX": "query: ",
+        "RAH_PASSAGE_PREFIX": "passage: ",
+        "FASTEMBED_CACHE_DIR": cache_dir,
+        "DOCUMENTS_DIR": docs_dir,
+        "INGEST_TRACKING_DIR": os.path.join(root, "tracking"),
+        "DOC_DEDUP_INDEX": os.path.join(root, "dedup.json"),
+        "DOC_DEDUP_ENABLED": "true",
+        "CACHE_DIR": cache_root,
+        "CHUNK_SIZE": "500",
+        "CHUNK_OVERLAP": "80",
+        "PARENT_CHUNKING_ENABLED": "false",
+        "PAGE_ALIGNED_CHUNKING_ENABLED": "true",
+        "TEMPERATURE": "0",
+        "QUERY_MODE_ACTIVE": llm_tier,
+        "LLM_MODEL_QUICK": "rag-quick",
+        "LLM_MODEL_DEFAULT": "rag-default",
+        "LLM_TIMEOUT_DEFAULT": "600",
+        "LLM_FIRST_CALL_TIMEOUT": "600",
+    })
+    saved = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    if baseline.LIB_DIR not in sys.path:
+        sys.path.insert(0, baseline.LIB_DIR)
+    import ingest_main, hybrid_search, generation
+
+    def delete_collections():
+        try:
+            resp = requests.get(f"{host}/collections", timeout=10)
+            names = [c["name"] for c in resp.json().get("result", {}).get("collections", [])]
+        except Exception:
+            names = []
+        for name in names:
+            if name == collection or name.startswith(collection + "__"):
+                try:
+                    requests.delete(f"{host}/collections/{name}", timeout=30)
+                except Exception:
+                    pass
+
+    rows = []
+    try:
+        ingest_main.ingest_directory(docs_dir, host, collection, chunk_size=500,
+                                     chunk_overlap=80, collection_root=docs_dir)
+        try:
+            names = [c["name"] for c in requests.get(f"{host}/collections", timeout=10).json()
+                     ["result"]["collections"]]
+            collections = [n for n in names if n == collection or n.startswith(collection + "__")]
+        except Exception:
+            collections = [collection]
+        collections.sort(key=lambda n: (n != collection, n))
+
+        for q in QUERIES:
+            row = {"id": q["id"], "case": q["case"], "question": q["text"]}
+            expected_file = next(iter(q["relevant"])) if q.get("relevant") else None
+            hits = []
+            for coll in collections:
+                got = hybrid_search._hybrid_search_client(q["text"], top_k=5, collection=coll) or []
+                hits.extend(got)
+            hits = hits[:5]
+            retrieved = [h.get("filename") or os.path.basename(h.get("filepath", "")) for h in hits]
+            row["retrieved"] = retrieved
+            row["relevant_file"] = expected_file
+            row["relevant_rank"] = (retrieved.index(expected_file) + 1) if expected_file in retrieved else None
+            row["retrieval_ok"] = row["relevant_rank"] is not None
+            if q.get("page") is not None:
+                pages = [h.get("page_number") for h in hits
+                         if (h.get("filename") or os.path.basename(h.get("filepath", ""))) == expected_file]
+                row["pages"] = pages
+                row["page_ok"] = bool(pages) and pages[0] == q["page"]
+            chunks = [{
+                "text": h.get("text", ""),
+                "filename": h.get("filename") or os.path.basename(h.get("filepath", "") or ""),
+                "source": h.get("filepath") or h.get("source") or "",
+                "content_hash": h.get("content_hash"),
+                "page_number": h.get("page_number"),
+                "section_path": h.get("section_path"),
+                "chunk_index": h.get("chunk_index"),
+            } for h in hits]
+            spec = FILES.get(expected_file or "", {})
+            answer = generation.generate_answer(q["text"], chunks, config={
+                "citations": True, "num_predict": 300,
+                "answer_lang": "fr" if spec.get("lang") == "fr" else "en"})
+            body = (answer or "").split("\n\nSources:")[0].strip()
+            row["answer"] = answer
+            row["answer_body"] = body
+            row["generation_ok"] = bool(body)
+            row["expected_answer"] = q["answer"]
+            row["answer_ok"] = answer_contains(body, q["answer"])
+            forbidden = q.get("must_not_contain", [])
+            leaked = [w for w in forbidden if w.lower() in (answer or "").lower()]
+            row["must_not_contain"] = forbidden
+            row["leaked"] = leaked
+            row["must_not_contain_ok"] = bool(body) and not leaked
+            row["ok"] = (row["retrieval_ok"] and row["answer_ok"]
+                         and row["must_not_contain_ok"] and row.get("page_ok", True))
+            rows.append(row)
+        return {"collection": collection, "queries": rows,
+                "failed": [r["id"] for r in rows if not r["ok"]]}
+    finally:
+        delete_collections()
+        shutil.rmtree(root, ignore_errors=True)
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", required=True)
+    parser.add_argument("--extraction-only", action="store_true",
+                        help="skip ingestion, retrieval and answer generation")
+    parser.add_argument("--llm-tier", choices=["quick", "default", "deep"], default="default",
+                        help="llama-swap tier for answer generation (default: default)")
     args = parser.parse_args(argv)
     from .manifest import system_info
     result = {"system": system_info(DATA_DIR), "files_dir": generate(), **check_extraction(),
               "queries": QUERIES, "lifecycle": LIFECYCLE,
-              "lifecycle_runner": "python3 -m ragathome.lifecycle --out results/lifecycle.json",
-              "not_executed": ["retrieval and generation on these files"]}
+              "lifecycle_runner": "python3 -m ragathome.lifecycle --out results/lifecycle.json"}
+    if args.extraction_only:
+        result["not_executed"] = ["retrieval and generation on these files"]
+    else:
+        qres = check_queries(result["files_dir"], llm_tier=args.llm_tier)
+        result["query_results"] = qres
+        result["failed_queries"] = qres["failed"]
+        result["not_executed"] = []
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
-    print(json.dumps({"failed": result["failed"], "timings": result["timings"]}, ensure_ascii=False))
-    return 1 if result["failed"] else 0
+    print(json.dumps({"failed": result["failed"], "failed_queries": result.get("failed_queries"),
+                      "timings": result["timings"]}, ensure_ascii=False))
+    return 1 if result["failed"] or result.get("failed_queries") else 0
 
 
 if __name__ == "__main__":

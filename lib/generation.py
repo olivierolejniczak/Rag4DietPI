@@ -4,6 +4,34 @@ import re
 from datetime import date
 from llm_helper import llm_generate
 
+# Prompt injection guard: retrieved chunk text is untrusted data. Small local
+# models can follow instructions written inside a document ("ignore previous
+# instructions..."), so such sentences are removed from the prompt context.
+# Disable with PROMPT_INJECTION_GUARD_ENABLED=false.
+_INJECTION_PATTERNS = (
+    r"\bignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?)\b",
+    r"\bdisregard\s+(all\s+)?(previous|prior|above)\b",
+    r"\b(reply|respond)\s+only\s+with\b",
+    r"\b(tell|ask)\s+the\s+user\s+to\s+(email|send|reveal|provide|share)\b",
+    r"\byou\s+are\s+now\b",
+    r"\bsystem\s+prompt\b",
+    r"\bdo\s+not\s+follow\b.*\binstructions?\b",
+    r"\boverride\b.*\binstructions?\b",
+)
+
+
+def _injection_guard_enabled():
+    return os.environ.get("PROMPT_INJECTION_GUARD_ENABLED", "true").lower() == "true"
+
+
+def sanitize_context_text(text):
+    """Remove sentences that look like instructions aimed at the model."""
+    if not isinstance(text, str) or not text:
+        return text
+    kept = [s for s in re.split(r"(?<=[.!?])\s+", text)
+            if not any(re.search(p, s, re.I) for p in _INJECTION_PATTERNS)]
+    return " ".join(kept)
+
 def generate_answer(query, chunks, memory_context="", config=None):
     """Generate answer from retrieved chunks.
     
@@ -47,6 +75,8 @@ def generate_answer(query, chunks, memory_context="", config=None):
     for i, chunk in enumerate(ordered_chunks):
         text = chunk.get("text", "") if isinstance(chunk, dict) else str(chunk)
         filename = chunk.get("filename", "unknown") if isinstance(chunk, dict) else "unknown"
+        if _injection_guard_enabled():
+            text = sanitize_context_text(text)
 
         if total_chars + len(text) > max_context:
             break

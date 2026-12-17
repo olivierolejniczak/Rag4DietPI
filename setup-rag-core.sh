@@ -763,6 +763,8 @@ RERANK_MODEL=ms-marco-MiniLM-L-12-v2
 RERANK_TOP_K=5
 RELEVANCE_FILTER_ENABLED=true
 RELEVANCE_THRESHOLD=0.3
+# Prompt injection guard: drop instruction-like sentences from retrieved context.
+PROMPT_INJECTION_GUARD_ENABLED=true
 
 # CRAG
 CRAG_ENABLED=false
