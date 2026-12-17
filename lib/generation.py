@@ -61,10 +61,26 @@ def generate_answer(query, chunks, memory_context="", config=None):
                 label = src
             else:
                 label = filename or "web"
-            if show_collection:
-                collection = chunk.get("collection") if isinstance(chunk, dict) else None
-                if collection:
-                    label = f"{label} [{collection}]"
+            # CDC 4.4 provenance: show the document version, page, section and
+            # passage index for local corpus chunks (web chunks have none).
+            if isinstance(chunk, dict):
+                details = []
+                content_hash = chunk.get("content_hash")
+                if content_hash:
+                    details.append(f"v={str(content_hash)[:8]}")
+                if chunk.get("page_number") is not None:
+                    details.append(f"p.{chunk.get('page_number')}")
+                section = chunk.get("section_path") or chunk.get("section")
+                if section:
+                    details.append(str(section))
+                if chunk.get("chunk_index") is not None:
+                    details.append(f"chunk {chunk.get('chunk_index')}")
+                if show_collection:
+                    collection = chunk.get("collection")
+                    if collection:
+                        details.append(str(collection))
+                if details:
+                    label = f"{label} [{', '.join(details)}]"
             sources.append((i + 1, label))
         else:
             context_parts.append(text)

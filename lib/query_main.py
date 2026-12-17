@@ -723,7 +723,18 @@ def main(query):
                 print(f"  [{i}] WEB: {source_url}")
             else:
                 sparse_tag = f" [sparse]" if sparse else ""
-                print(f"  [{i}] {filename} (score: {score:.3f}){sparse_tag}")
+                details = []
+                if chunk.get("content_hash"):
+                    details.append(f"v={str(chunk.get('content_hash'))[:8]}")
+                if chunk.get("page_number") is not None:
+                    details.append(f"p.{chunk.get('page_number')}")
+                section = chunk.get("section_path") or chunk.get("section")
+                if section:
+                    details.append(str(section))
+                if chunk.get("chunk_index") is not None:
+                    details.append(f"chunk {chunk.get('chunk_index')}")
+                meta_tag = f" [{', '.join(details)}]" if details else ""
+                print(f"  [{i}] {filename} (score: {score:.3f}){sparse_tag}{meta_tag}")
         print("\n=== Answer ===")
     
     print(answer)

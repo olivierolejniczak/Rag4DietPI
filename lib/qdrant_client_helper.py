@@ -114,6 +114,131 @@ def delete_orphan_chunks(collection_name, file_path, keep_count):
     except Exception:
         return False
 
+def document_points_filter(content_hash=None, filepaths=None):
+    """Filter matching one document's points.
+
+    New points carry content_hash. Legacy points do not, so they are matched
+    by their old filepath only when content_hash is empty - never by filepath
+    alone, or deleting an old version would also delete the new points that
+    reuse the same filepath.
+    """
+    clauses = []
+    if content_hash:
+        clauses.append({"key": "content_hash", "match": {"value": content_hash}})
+    for fp in (filepaths or []):
+        clauses.append({"must": [
+            {"key": "filepath", "match": {"value": fp}},
+            {"is_empty": {"key": "content_hash"}},
+        ]})
+    if not clauses:
+        return None
+    if len(clauses) == 1:
+        return {"must": [clauses[0]]}
+    return {"should": clauses}
+
+
+def set_payload_by_filter(collection_name, points_filter, payload):
+    """Overwrite payload fields on all points matching a filter."""
+    if not points_filter:
+        return False
+    config = _get_config()
+    url = f"{config['host']}/collections/{collection_name}/points/payload"
+    try:
+        resp = requests.post(url, json={"payload": payload, "filter": points_filter},
+                             params={"wait": "true"}, timeout=30)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def delete_points_by_filter(collection_name, points_filter):
+    """Delete all points matching a filter."""
+    if not points_filter:
+        return False
+    config = _get_config()
+    url = f"{config['host']}/collections/{collection_name}/points/delete"
+    try:
+        resp = requests.post(url, json={"filter": points_filter},
+                             params={"wait": "true"}, timeout=30)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def scroll_points_by_filter(collection_name, points_filter, limit=256):
+    """Return all points matching a filter with payload and vectors, or None on error."""
+    if not points_filter:
+        return None
+    config = _get_config()
+    url = f"{config['host']}/collections/{collection_name}/points/scroll"
+    points = []
+    offset = None
+    while True:
+        body = {"filter": points_filter, "limit": limit, "with_payload": True, "with_vector": True}
+        if offset is not None:
+            body["offset"] = offset
+        try:
+            resp = requests.post(url, json=body, timeout=30)
+        except Exception:
+            return None
+        if resp.status_code != 200:
+            return None
+        result = resp.json().get("result", {}) or {}
+        points.extend(result.get("points", []))
+        offset = result.get("next_page_offset")
+        if not offset:
+            break
+    return points
+
+
+def upsert_raw_points(collection_name, points, batch_size=100):
+    """Upsert already-built points (id, vector, payload), keeping vectors as-is."""
+    if not points:
+        return True
+    config = _get_config()
+    url = f"{config['host']}/collections/{collection_name}/points"
+    try:
+        for i in range(0, len(points), batch_size):
+            resp = requests.put(url, json={"points": points[i:i + batch_size]},
+                                params={"wait": "true"}, timeout=60)
+            if resp.status_code != 200:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def ensure_collection_matching_points(collection_name, sample_vector):
+    """Create a collection with the same vector schema as an existing point."""
+    config = _get_config()
+    url = f"{config['host']}/collections/{collection_name}"
+    try:
+        if requests.get(url, timeout=10).status_code == 200:
+            return True
+    except Exception:
+        return False
+
+    if isinstance(sample_vector, dict):
+        dense_name = os.environ.get("DENSE_VECTOR_NAME", "dense")
+        sparse_name = os.environ.get("SPARSE_VECTOR_NAME", "sparse")
+        dense_vec = sample_vector.get(dense_name)
+        if dense_vec is None and sample_vector:
+            dense_vec = next(iter(sample_vector.values()))
+        size = len(dense_vec) if dense_vec is not None else int(os.environ.get("EMBEDDING_DIMENSION", "768"))
+        body = {
+            "vectors": {dense_name: {"size": size, "distance": "Cosine"}},
+            "sparse_vectors": {sparse_name: {}},
+        }
+    else:
+        body = {"vectors": {"size": len(sample_vector), "distance": "Cosine"}}
+
+    try:
+        resp = requests.put(url, json=body, timeout=30)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
 def is_client_available():
     """Check if qdrant-client is installed"""
     try:

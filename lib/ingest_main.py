@@ -18,6 +18,7 @@ import sys
 import json
 import hashlib
 import re
+import shutil
 import time
 
 # Suppress OpenCV/OpenGL warnings on headless systems
@@ -66,11 +67,22 @@ from qdrant_client_helper import (
     get_client_mode,
     check_collection_status,
     delete_orphan_chunks,
+    document_points_filter,
+    set_payload_by_filter,
+    delete_points_by_filter,
+    scroll_points_by_filter,
+    upsert_raw_points,
+    ensure_collection_matching_points,
 )
 
 # dedup: Document-level dedup
 from doc_dedup import (
-    is_duplicate_doc,
+    find_duplicate_doc,
+    find_near_duplicate,
+    add_doc_alias,
+    sync_doc_paths,
+    remove_doc_by_paths,
+    get_doc_content_hash,
     mark_doc_ingested,
     get_doc_index_stats,
 )
@@ -110,24 +122,305 @@ def get_file_hash(file_path):
             hasher.update(chunk)
     return hasher.hexdigest()
 
-def is_file_processed(file_path, tracking_dir=".ingest_tracking"):
-    """Check if file was already processed"""
-    file_hash = get_file_hash(file_path)
-    track_file = os.path.join(tracking_dir, f"{file_hash}.json")
-    return os.path.exists(track_file)
 
-def mark_file_processed(file_path, metadata, tracking_dir=".ingest_tracking"):
-    """Mark file as processed"""
+def _tracking_dir():
+    """Tracking directory (override with INGEST_TRACKING_DIR, e.g. in tests)."""
+    return os.environ.get("INGEST_TRACKING_DIR", ".ingest_tracking")
+
+
+def _tracking_file(file_hash, tracking_dir=None):
+    return os.path.join(tracking_dir or _tracking_dir(), f"{file_hash}.json")
+
+
+def is_file_processed(file_path, tracking_dir=None, file_hash=None):
+    """Check if file was already processed (by content hash)"""
+    file_hash = file_hash or get_file_hash(file_path)
+    return os.path.exists(_tracking_file(file_hash, tracking_dir))
+
+
+def load_tracking_entry(file_hash, tracking_dir=None):
+    """Load one tracking record; old records only have "file", not "paths"."""
+    path = _tracking_file(file_hash, tracking_dir)
+    try:
+        with open(path, 'r') as f:
+            entry = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(entry, dict):
+        return None
+    entry.setdefault("hash", file_hash)
+    paths = entry.get("paths")
+    if not isinstance(paths, list) or not paths:
+        paths = [entry["file"]] if entry.get("file") else []
+    entry["paths"] = paths
+    entry.setdefault("points_hash", entry.get("points_hash") or file_hash)
+    return entry
+
+
+def _write_tracking_entry(file_hash, entry, tracking_dir=None):
+    tracking_dir = tracking_dir or _tracking_dir()
     os.makedirs(tracking_dir, exist_ok=True)
-    file_hash = get_file_hash(file_path)
-    track_file = os.path.join(tracking_dir, f"{file_hash}.json")
-    with open(track_file, 'w') as f:
-        json.dump({
-            "file": sanitize_fs_text(file_path),
-            "hash": file_hash,
-            "processed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "metadata": metadata,
-        }, f, indent=2)
+    payload = {k: v for k, v in entry.items() if not k.startswith("_")}
+    payload["hash"] = file_hash
+    with open(_tracking_file(file_hash, tracking_dir), 'w') as f:
+        json.dump(payload, f, indent=2)
+
+
+def mark_file_processed(file_path, metadata, tracking_dir=None, file_hash=None,
+                        collection=None, doc_hash=None, points_hash=None):
+    """Mark file as processed, keeping every path already known for this hash.
+
+    points_hash is the content hash whose vectors are stored in Qdrant. It is
+    the file hash for a normal ingest, or the primary file hash for a text
+    duplicate indexed once (CDC 4.4).
+    """
+    file_path_display = sanitize_fs_text(file_path)
+    file_hash = file_hash or get_file_hash(file_path)
+    entry = load_tracking_entry(file_hash, tracking_dir) or {}
+    paths = list(entry.get("paths") or [])
+    if file_path_display not in paths:
+        paths.append(file_path_display)
+    entry.update({
+        "file": paths[0] if paths else file_path_display,
+        "paths": paths,
+        "hash": file_hash,
+        "processed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "metadata": metadata,
+    })
+    if collection:
+        entry["collection"] = collection
+    if doc_hash:
+        entry["doc_hash"] = doc_hash
+    entry["points_hash"] = points_hash or entry.get("points_hash") or file_hash
+    entry["payload_paths"] = [file_path_display]
+    _write_tracking_entry(file_hash, entry, tracking_dir)
+    return entry
+
+
+def _write_alias_tracking(file_hash, file_path_display, primary_hash, collection_name, doc_hash):
+    """Track a text-duplicate file as an alias of the already indexed document."""
+    entry = load_tracking_entry(file_hash) or {}
+    paths = list(entry.get("paths") or [])
+    if file_path_display not in paths:
+        paths.append(file_path_display)
+    entry.update({
+        "file": paths[0],
+        "paths": paths,
+        "processed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "collection": collection_name,
+        "doc_hash": doc_hash,
+        "points_hash": primary_hash,
+        "payload_paths": entry.get("payload_paths", []),
+        "metadata": {"alias_of": primary_hash},
+    })
+    _write_tracking_entry(file_hash, entry)
+
+
+_parser_version_cache = None
+
+
+def get_parser_version():
+    """Version string of the extraction parser (CDC 4.4, stored per passage)."""
+    global _parser_version_cache
+    if _parser_version_cache is None:
+        try:
+            from importlib.metadata import version
+            _parser_version_cache = f"unstructured-{version('unstructured')}"
+        except Exception:
+            _parser_version_cache = "unstructured"
+    return _parser_version_cache
+
+
+def _chunker_version(chunk_size, chunk_overlap):
+    parent = os.environ.get("PARENT_CHUNKING_ENABLED", "false").lower() == "true"
+    return (f"smart_chunk:size={chunk_size}:overlap={chunk_overlap}"
+            f":page={int(page_aligned_chunking_enabled())}:parents={int(parent)}")
+
+
+def _embedding_model_name():
+    return os.environ.get("FASTEMBED_MODEL", "BAAI/bge-base-en-v1.5")
+
+
+def _chunk_section(chunk):
+    """Section heading kept for provenance (chunker section_path or markdown heading)."""
+    section = chunk.get("section_path") or chunk.get("section")
+    if section:
+        return section
+    match = re.search(r"(?m)^#{1,6}\s+(.+)$", chunk.get("text", ""))
+    return match.group(1).strip() if match else None
+
+
+def _build_payload(chunk, index, filename, file_path_display, paths, file_hash,
+                   parser_version, chunker_version, embedding_model, sparse_model=None):
+    """Build one passage payload with provenance and versions (CDC 4.4)."""
+    payload = {
+        "text": chunk["text"],
+        "filename": filename,
+        "filepath": file_path_display,
+        "paths": paths,
+        "chunk_index": index,
+        "chunk_type": chunk.get("type", "unknown"),
+        "char_count": chunk.get("char_count", len(chunk["text"])),
+        "parser": "unstructured",
+        "parser_version": parser_version,
+        "chunker_version": chunker_version,
+        "embedding_model": embedding_model,
+        "content_hash": file_hash,
+        "section_path": _chunk_section(chunk),
+        "context": chunk.get("context") or None,
+        "raptor_layer": chunk.get("raptor_layer"),
+        "page_number": chunk.get("page_number"),
+        "ingested_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    if sparse_model:
+        payload["sparse_model"] = sparse_model
+    return payload
+
+
+def clear_query_cache(cache_dir=None):
+    """Drop cached answers after a document is changed, moved or removed."""
+    base = cache_dir or os.environ.get("CACHE_DIR", "./cache")
+    queries = os.path.join(base, "queries")
+    if os.path.isdir(queries):
+        shutil.rmtree(queries)
+        os.makedirs(queries, exist_ok=True)
+        return True
+    return False
+
+
+def _is_under(path, root):
+    try:
+        p = os.path.realpath(os.path.abspath(path))
+        r = os.path.realpath(os.path.abspath(root))
+        return p == r or p.startswith(r + os.sep)
+    except Exception:
+        return False
+
+
+def move_document_points(old_collection, new_collection, points_filter, payload_updates):
+    """Move a document's points to another collection without re-embedding.
+
+    Used when a rename changes the top-level folder (thus the per-folder
+    collection). Vectors and point ids are kept unchanged (CDC 4.4).
+    """
+    points = scroll_points_by_filter(old_collection, points_filter)
+    if points is None:
+        return False
+    if not points:
+        return True
+    sample = points[0].get("vector")
+    if not ensure_collection_matching_points(new_collection, sample):
+        return False
+    moved = []
+    for p in points:
+        payload = dict(p.get("payload") or {})
+        payload.update(payload_updates)
+        moved.append({"id": p["id"], "vector": p.get("vector"), "payload": payload})
+    if not upsert_raw_points(new_collection, moved):
+        return False
+    return delete_points_by_filter(old_collection, points_filter)
+
+
+def reconcile_lifecycle(current_by_hash, scope_root, base_collection, docs_root, tracking_dir=None):
+    """Sync tracking, payload paths, and Qdrant points with the files on disk.
+
+    current_by_hash: {file_content_hash: set(filepaths currently on disk)}
+    - removed file (or no paths left for a duplicate): delete its points,
+      tracking entries, dedup entries, and clear the query cache.
+    - renamed file or removed duplicate alias: update filepath/paths payload
+      (and move collection when the top-level folder changed) with no new
+      embeddings.
+    - only entries whose stored paths are under scope_root are touched, so
+      ingesting one subfolder never deletes documents from another folder.
+    """
+    tracking_dir = tracking_dir or _tracking_dir()
+    summary = {"updated": 0, "moved": 0, "deleted": 0, "cache_cleared": False}
+    if not os.path.isdir(tracking_dir):
+        return summary
+
+    entries = []
+    for name in sorted(os.listdir(tracking_dir)):
+        if not name.endswith(".json"):
+            continue
+        file_hash = name[:-5]
+        entry = load_tracking_entry(file_hash, tracking_dir)
+        if not entry:
+            continue
+        old_paths = entry.get("paths") or []
+        if not any(_is_under(p, scope_root) for p in old_paths):
+            continue
+        entry["_hash_file"] = file_hash
+        entries.append(entry)
+
+    groups = {}
+    for entry in entries:
+        points_hash = entry.get("points_hash") or entry.get("_hash_file")
+        groups.setdefault(points_hash, []).append(entry)
+
+    changed = False
+    for points_hash, group in groups.items():
+        old_paths = sorted({p for e in group for p in (e.get("paths") or [])})
+        primary = next((e for e in group if e.get("_hash_file") == points_hash), group[0])
+        old_primary = primary.get("file") or (primary.get("paths") or old_paths or [""])[0]
+        old_collection = primary.get("collection") or collection_for_path(old_primary, docs_root, base_collection)
+
+        current_paths = sorted({
+            p for e in group
+            for p in current_by_hash.get(e.get("_hash_file"), set())
+        })
+
+        points_filter = document_points_filter(points_hash, old_paths)
+
+        if not current_paths:
+            delete_points_by_filter(old_collection, points_filter)
+            for e in group:
+                try:
+                    os.remove(_tracking_file(e["_hash_file"], tracking_dir))
+                except FileNotFoundError:
+                    pass
+            remove_doc_by_paths(old_paths)
+            summary["deleted"] += 1
+            changed = True
+            continue
+
+        new_primary = old_primary if old_primary in current_paths else current_paths[0]
+        new_collection = collection_for_path(new_primary, docs_root, base_collection)
+        new_payload = {
+            "filepath": new_primary,
+            "filename": os.path.basename(new_primary),
+            "paths": current_paths,
+        }
+        payload_changed = sorted(primary.get("payload_paths") or []) != current_paths
+
+        if new_collection != old_collection:
+            if move_document_points(old_collection, new_collection, points_filter, new_payload):
+                summary["moved"] += 1
+                changed = True
+        elif payload_changed:
+            set_payload_by_filter(old_collection, points_filter, new_payload)
+            summary["updated"] += 1
+            changed = True
+
+        for e in group:
+            own_paths = sorted(current_by_hash.get(e.get("_hash_file"), set()))
+            if not own_paths:
+                try:
+                    os.remove(_tracking_file(e["_hash_file"], tracking_dir))
+                except FileNotFoundError:
+                    pass
+                continue
+            e["paths"] = own_paths
+            e["file"] = e.get("file") if e.get("file") in own_paths else own_paths[0]
+            e["payload_paths"] = current_paths
+            e["collection"] = new_collection
+            _write_tracking_entry(e["_hash_file"], e, tracking_dir)
+
+        if new_collection != old_collection or payload_changed:
+            sync_doc_paths(old_paths, current_paths, new_primary, os.path.basename(new_primary))
+
+    if changed:
+        summary["cache_cleared"] = clear_query_cache()
+    return summary
 
 def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_overlap=80, 
                 debug=False, force=False):
@@ -148,6 +441,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     filename = sanitize_fs_text(os.path.basename(file_path))
     file_path_display = sanitize_fs_text(file_path)
     sparse_enabled = os.environ.get("SPARSE_EMBED_ENABLED", "true").lower() == "true"
+    file_hash = get_file_hash(file_path)
 
     # title: path relative to the documents root, when resolvable - carries
     # parent folder names (property/tenant identity, etc.) into the title.
@@ -159,9 +453,10 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
         rel_path = filename
     rel_path = sanitize_fs_text(rel_path)
 
-    # Check if already processed
-    if not force and is_file_processed(file_path):
-        return {"status": "skipped", "filename": filename, "reason": "already processed"}
+    # Check if already processed (same file content hash)
+    if not force and is_file_processed(file_path, file_hash=file_hash):
+        return {"status": "skipped", "filename": filename, "reason": "already processed",
+                "hash": file_hash, "filepath": file_path_display}
     
     # Check extension
     ext = os.path.splitext(file_path)[1].lower()
@@ -177,18 +472,36 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     
     if not text or "error" in parse_meta:
         error = parse_meta.get("error", "No text extracted")
-        return {"status": "error", "filename": filename, "error": error}
+        return {"status": "error", "filename": filename, "error": error,
+                "hash": file_hash, "filepath": file_path_display}
     
-    # dedup: Document-level dedup - check if same content already ingested
+    # dedup: Document-level dedup - check if same text content already ingested.
+    # CDC 4.4: an identical copy is indexed once; its path is kept as alias of
+    # the already indexed document (payload paths + tracking entry).
     doc_dedup_enabled = os.environ.get("DOC_DEDUP_ENABLED", "true").lower() == "true"
     if doc_dedup_enabled and not force:
-        is_dup, original_file = is_duplicate_doc(text, filename)
-        if is_dup:
+        dup_entry = find_duplicate_doc(text)
+        if dup_entry:
+            primary_hash = dup_entry.get("file_hash")
+            if primary_hash:
+                _write_alias_tracking(file_hash, file_path_display, primary_hash,
+                                      collection_name, get_doc_content_hash(text))
+                add_doc_alias(text, file_path_display)
             return {
-                "status": "skipped", 
-                "filename": filename, 
-                "reason": f"duplicate content (same as {original_file})"
+                "status": "skipped",
+                "filename": filename,
+                "reason": f"duplicate content (same as {dup_entry.get('filename', 'unknown')})",
+                "hash": file_hash,
+                "filepath": file_path_display,
+                "points_hash": primary_hash,
             }
+
+    # CDC 4.4: near-duplicates are reported, never removed automatically.
+    near_duplicate_of = None
+    if doc_dedup_enabled:
+        near = find_near_duplicate(text)
+        if near:
+            near_duplicate_of = near[0]
     
     # Chunk text. page: page-aligned chunking never merges content across a
     # page boundary and tags each chunk with page_number (requires the parser
@@ -204,7 +517,8 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     )
     
     if not chunks:
-        return {"status": "empty", "filename": filename}
+        return {"status": "empty", "filename": filename, "hash": file_hash,
+                "filepath": file_path_display}
 
     # title: prepend a readable title line derived from the filename to every
     # chunk's text, so identifying info that only lives in the filename (names,
@@ -268,6 +582,12 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     if sparse_enabled and is_sparse_embed_available():
         sparse_embeddings = get_sparse_embeddings_batch(texts)
     
+    # CDC 4.4 versions and provenance recorded on every passage
+    parser_version = get_parser_version()
+    chunker_version = _chunker_version(chunk_size, chunk_overlap)
+    embedding_model = _embedding_model_name()
+    payload_paths = [file_path_display]
+
     # Prepare points for Qdrant. Use a 60-bit file hash (15 hex chars): it
     # leaves headroom for the +chunk_index offset below while making cross-file
     # id collisions negligible. The old 8-hex/32-bit id collided within tens of
@@ -276,6 +596,7 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     
     if sparse_enabled and sparse_embeddings:
         # Hybrid points with named vectors (hybrid)
+        sparse_model = os.environ.get("SPARSE_EMBED_MODEL", "prithivida/Splade_PP_en_v1")
         points = []
         for i, (chunk, dense_emb, sparse_emb) in enumerate(zip(chunks, dense_embeddings, sparse_embeddings)):
             point_id = base_id + i
@@ -283,20 +604,9 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
                 "id": point_id,
                 "dense_vector": dense_emb,
                 "sparse_vector": sparse_emb,
-                "payload": {
-                    "text": chunk["text"],
-                    "filename": filename,
-                    "filepath": file_path_display,
-                    "chunk_index": i,
-                    "chunk_type": chunk.get("type", "unknown"),
-                    "char_count": chunk.get("char_count", len(chunk["text"])),
-                    "parser": "unstructured",
-                    "sparse_model": os.environ.get("SPARSE_EMBED_MODEL", "prithivida/Splade_PP_en_v1"),
-                    "context": chunk.get("context") or None,
-                    "raptor_layer": chunk.get("raptor_layer"),
-                    "page_number": chunk.get("page_number"),
-                    "ingested_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                }
+                "payload": _build_payload(chunk, i, filename, file_path_display, payload_paths,
+                                          file_hash, parser_version, chunker_version,
+                                          embedding_model, sparse_model=sparse_model),
             })
         
         batch_size = _int_env("QDRANT_BATCH_SIZE", 100)
@@ -309,44 +619,40 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
             points.append({
                 "id": point_id,
                 "vector": embedding,
-                "payload": {
-                    "text": chunk["text"],
-                    "filename": filename,
-                    "filepath": file_path_display,
-                    "chunk_index": i,
-                    "chunk_type": chunk.get("type", "unknown"),
-                    "char_count": chunk.get("char_count", len(chunk["text"])),
-                    "parser": "unstructured",
-                    "context": chunk.get("context") or None,
-                    "raptor_layer": chunk.get("raptor_layer"),
-                    "page_number": chunk.get("page_number"),
-                    "ingested_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                }
+                "payload": _build_payload(chunk, i, filename, file_path_display, payload_paths,
+                                          file_hash, parser_version, chunker_version,
+                                          embedding_model),
             })
 
         batch_size = _int_env("QDRANT_BATCH_SIZE", 100)
         success = upload_points(qdrant_host, collection_name, points, batch_size)
     
     if not success:
-        return {"status": "error", "filename": filename, "error": "Upload failed"}
+        return {"status": "error", "filename": filename, "error": "Upload failed",
+                "hash": file_hash, "filepath": file_path_display}
 
     # Remove any stale chunks left over from a previous, longer version of this
     # file. Re-ingesting a shortened document overwrites indices 0..N-1 by id
     # but would otherwise orphan the old tail (index >= N).
     delete_orphan_chunks(collection_name, file_path_display, len(chunks))
 
-    # Mark as processed
+    # Mark as processed (versions and provenance recorded in tracking)
+    doc_hash = get_doc_content_hash(text)
+    sparse_model = os.environ.get("SPARSE_EMBED_MODEL", "prithivida/Splade_PP_en_v1") if sparse_embeddings else None
     mark_file_processed(file_path, {
         "chunks": len(chunks),
         "parser": "unstructured",
+        "parser_version": parser_version,
+        "chunker_version": chunker_version,
+        "embedding_model": embedding_model,
         "dimension": dimension,
         "sparse_enabled": sparse_enabled and sparse_embeddings is not None,
-        "sparse_model": os.environ.get("SPARSE_EMBED_MODEL", "prithivida/Splade_PP_en_v1") if sparse_embeddings else None,
-    })
+        "sparse_model": sparse_model,
+    }, file_hash=file_hash, collection=collection_name, doc_hash=doc_hash)
     
-    # dedup: Mark document content as ingested for dedup
+    # dedup: Mark document content as ingested for dedup (keeps alias paths)
     if doc_dedup_enabled:
-        mark_doc_ingested(text, filename, file_path_display)
+        mark_doc_ingested(text, filename, file_path_display, file_hash=file_hash)
     
     return {
         "status": "success",
@@ -354,6 +660,9 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
         "chunks": len(chunks),
         "chars": len(text),
         "sparse": sparse_embeddings is not None,
+        "hash": file_hash,
+        "filepath": file_path_display,
+        "near_duplicate_of": near_duplicate_of,
     }
 
 def ingest_directory(docs_dir, qdrant_host, collection_name, chunk_size=500,
@@ -441,7 +750,34 @@ def ingest_directory(docs_dir, qdrant_host, collection_name, chunk_size=500,
             results["errors"] += 1
             err = result.get("error", "unknown")[:50]
             print(f" -> ERROR: {err}")
-    
+
+        if result.get("near_duplicate_of"):
+            print(f"    [near-duplicate of {result['near_duplicate_of']}] (kept)")
+
+    # CDC 4.4 file-level lifecycle sync: deleted/renamed/duplicate paths.
+    current_by_hash = {}
+    for r in results["files"]:
+        h = r.get("hash")
+        fp = r.get("filepath")
+        if h and fp:
+            current_by_hash.setdefault(h, set()).add(fp)
+    results["lifecycle"] = reconcile_lifecycle(
+        current_by_hash, scope_root=docs_dir,
+        base_collection=collection_name, docs_root=collection_root,
+    )
+    lifecycle = results["lifecycle"]
+    if lifecycle.get("deleted") or lifecycle.get("updated") or lifecycle.get("moved"):
+        print(f"\nLifecycle sync: {lifecycle['updated']} path update(s), "
+              f"{lifecycle['moved']} collection move(s), "
+              f"{lifecycle['deleted']} deletion(s)")
+
+    # CDC 4.4: failed/empty files listed with their reason (can be retried).
+    failed = [r for r in results["files"] if r["status"] == "error"]
+    if failed:
+        print("\nFiles to retry (extraction failed):")
+        for r in failed:
+            print(f"  {r['filename']}: {r.get('error', 'unknown')}")
+
     return results
 
 def main():
@@ -486,10 +822,10 @@ def main():
         for name in targets:
             delete_collection(name)
         # Clear tracking files
-        import shutil
-        if os.path.exists(".ingest_tracking"):
-            shutil.rmtree(".ingest_tracking")
-            os.makedirs(".ingest_tracking")
+        tracking_dir = _tracking_dir()
+        if os.path.exists(tracking_dir):
+            shutil.rmtree(tracking_dir)
+            os.makedirs(tracking_dir)
         # Clear dedup index (dedup)
         dedup_index = os.environ.get("DOC_DEDUP_INDEX", "cache/doc_dedup.json")
         if os.path.exists(dedup_index):

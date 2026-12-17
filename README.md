@@ -234,6 +234,17 @@ becomes its own Qdrant collection, named `documents__<slug>` (e.g.
 query can be scoped to one of them with `query.sh --source <name>` — and so
 rebuilding one source never touches the others.
 
+**Document lifecycle (CDC §4.4).** A directory ingest also syncs the index with
+the files on disk. Identical files are indexed once and all their paths are kept
+in the passage payload (`paths`); near-duplicates are flagged, not removed. A
+renamed file gets its path updated without new embeddings (its points move to
+the new folder's collection when needed). A file deleted from disk has its
+passages and tracking removed, and the query cache is cleared. Each passage also
+stores `content_hash`, `parser_version`, `chunker_version`, and
+`embedding_model`; citations show the short version, page, section, and chunk
+number. Failed files are listed with their reason at the end of the run and are
+retried on the next ingest.
+
 **What gets parsed (20+ formats).** PDF, DOCX, legacy `.doc` (via antiword),
 PPTX, XLSX, RTF, ODT; plain `txt/md/html`; structured `csv/tsv/json/xml`; email
 `eml/msg`; and image OCR (Tesseract, **French + English** packs). CSVs are indexed

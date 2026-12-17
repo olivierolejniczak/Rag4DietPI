@@ -210,6 +210,11 @@ def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=Non
                 "parent_id": payload.get("parent_id"),
                 "parent_text": payload.get("parent_text"),
                 "section_path": payload.get("section_path"),
+                "content_hash": payload.get("content_hash", ""),
+                "parser_version": payload.get("parser_version", ""),
+                "chunker_version": payload.get("chunker_version", ""),
+                "embedding_model": payload.get("embedding_model", ""),
+                "paths": payload.get("paths", []),
             })
     
     return results
