@@ -363,6 +363,33 @@ def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=Non
     from hybrid_search_legacy import hybrid_search as legacy_search
     return legacy_search(query, top_k, alpha, hyde_embedding, collection)
 
+def _rank_by_best_collection(chunks):
+    """Put chunks from the strongest collection first.
+
+    Fan-out searches unrelated folders, so a weak match in another folder can
+    slip into the top_k list next to strong matches. Score each collection by
+    the mean of its two best cross-encoder scores and promote the winner.
+    Chunks from other collections stay as fallback when the winner has fewer
+    than top_k chunks.
+    """
+    by_collection = {}
+    for chunk in chunks:
+        by_collection.setdefault(chunk.get("collection", ""), []).append(chunk)
+    if len(by_collection) <= 1:
+        return chunks
+
+    def strength(items):
+        scores = sorted((float(i.get("rerank_score", 0) or 0) for i in items), reverse=True)
+        top = scores[:2]
+        return sum(top) / len(top)
+
+    winner = max(by_collection, key=lambda name: strength(by_collection[name]))
+    winners = by_collection.pop(winner)
+    others = [chunk for items in by_collection.values() for chunk in items]
+    winners.sort(key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)
+    others.sort(key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)
+    return winners + others
+
 def hybrid_search_all_collections(query, top_k=5, alpha=0.5, hyde_embedding=None, base_collection=None):
     """Fan out hybrid search across every collection for this dataset (one per
     top-level documents folder), merge results, and keep only the top_k best
@@ -417,9 +444,9 @@ def hybrid_search_all_collections(query, top_k=5, alpha=0.5, hyde_embedding=None
     if merged and os.environ.get("ADAPTIVE_GATE_RERANK_ENABLED", "true").lower() == "true":
         try:
             from post_retrieval import rerank_chunks
-            reranked = rerank_chunks(query, merged, top_k=top_k)
-            if reranked:
-                merged = reranked
+            reranked = rerank_chunks(query, merged, top_k=None)
+            if reranked and any("rerank_score" in c for c in reranked):
+                merged = _rank_by_best_collection(reranked)
         except Exception as e:
             if debug:
                 print(f"  [HYBRID] Fan-out rerank skipped: {e}")
