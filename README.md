@@ -243,7 +243,9 @@ passages and tracking removed, and the query cache is cleared. Each passage also
 stores `content_hash`, `parser_version`, `chunker_version`, and
 `embedding_model`; citations show the short version, page, section, and chunk
 number. Failed files are listed with their reason at the end of the run and are
-retried on the next ingest.
+retried on the next ingest. OCR files are counted separately, and low-confidence
+OCR output (less text than `OCR_MIN_CHARS`, default 100 characters) is listed
+for review.
 
 **What gets parsed (20+ formats).** PDF, DOCX, legacy `.doc` (via antiword),
 PPTX, XLSX, RTF, ODT; plain `txt/md/html`; structured `csv/tsv/json/xml`; email
@@ -252,10 +254,13 @@ in **dual mode** — the raw structured rows *and* a natural-language rendering 
 each row (`CSV_NL_LANG=fr`) — so tabular data is retrievable by meaning, not just
 exact cell matches. Chunking defaults: `CHUNK_SIZE=700`, `CHUNK_OVERLAP=50`.
 
-Every chunk is embedded **twice**: a dense vector (FastEmbed `bge-base-en-v1.5`,
-768-d) for semantic similarity and a sparse SPLADE vector
-(`prithivida/Splade_PP_en`) for lexical/keyword matching. Both live in the same
-collection so hybrid search can fuse them at query time.
+Every chunk is embedded **twice**: a dense vector from the configured FastEmbed
+model (`FASTEMBED_MODEL`; setup picks `bge-small-en-v1.5` 384-d under 8GB RAM,
+`bge-base-en-v1.5` 768-d for 8–16GB, `bge-large-en-v1.5` 1024-d above that, and
+any FastEmbed model such as `intfloat/multilingual-e5-large` can be set for a
+multilingual corpus) and a sparse SPLADE vector (`prithivida/Splade_PP_en_v1`)
+for lexical/keyword matching. Both live in the same collection so hybrid search
+can fuse them at query time.
 
 ### `query.sh` — asking questions
 
@@ -533,7 +538,7 @@ box described above — no GPU. Treat them as order-of-magnitude, not guarantees
 
 | Operation | Throughput / latency | Notes |
 |-----------|----------------------|-------|
-| **Ingestion** | **~1.9 chunks/second** | End-to-end (parse + dense + SPLADE embed + upsert). **SPLADE sparse embedding dominates** the time; dense bge-base is cheap by comparison. |
+| **Ingestion** | **~1.9 chunks/second** | End-to-end (parse + dense + SPLADE embed + upsert). **SPLADE sparse embedding dominates** the time; dense embedding (measured with the bge-base profile) is cheap by comparison. |
 | Ingesting ~5,600 chunks | ~45–50 min | e.g. the live `documents__maisons` collection holds **5,589** points. |
 | **Retrieval only** (`--rag-only`) | **~3 s / query** | Hybrid dense+sparse search + Qdrant RRF fusion over the collection. |
 | **End-to-end answer** (`--ultrafast`, 1.5B) | **~25 s / query** | Includes generation; produces a correct, grounded answer (French corpus). |
@@ -595,9 +600,12 @@ curl -L https://www.gutenberg.org/files/84/84-0.txt      -o ./documents/gutenber
 
 ## System Requirements
 
-Embeddings are fixed at FastEmbed `bge-base-en-v1.5` (768 dim) on every tier, so
-the vector space stays consistent regardless of hardware. Only the LLM tiers that
-fit the RAM budget are downloaded.
+Embeddings use FastEmbed. Setup picks the dense model from the RAM budget:
+`bge-small-en-v1.5` (384 dim) under 8GB, `bge-base-en-v1.5` (768 dim) for
+8–16GB, and `bge-large-en-v1.5` (1024 dim) above that. The model is fixed in
+`FASTEMBED_MODEL` so the vector space stays consistent after setup; changing it
+later needs a re-ingest (`./ingest.sh --recreate`). Only the LLM tiers that fit
+the RAM budget are downloaded.
 
 ### Minimum (4GB RAM)
 - LLM tiers: `rag-quick` only (qwen2.5-1.5b-instruct)
@@ -652,9 +660,10 @@ tiers map to three models, loaded only when used and unloaded after a TTL:
 
 Which models are downloaded depends on the available RAM budget (total RAM minus
 a reserve): the 1.5b is always fetched; the 3b and 4b are added only if they fit.
-Embeddings use FastEmbed (`bge-base-en-v1.5`, 768-d) as the primary
-source; llama-swap serves a matching `bge-base` GGUF (`rag-embed`) only as a
-fallback, so the vector space stays consistent and no re-ingest is needed.
+Embeddings use FastEmbed with the model set in `FASTEMBED_MODEL` (see System
+Requirements above for the RAM profile choices). llama-swap also serves
+`bge-base-en-v1.5` as `rag-embed`, a dormant fallback that only matches an index
+built with that 768-d model.
 
 **Low memory footprint by design.** Because llama-swap loads a model only on the
 first request that needs it and unloads it after an idle TTL, at most one LLM is
@@ -710,7 +719,7 @@ through the llama-swap API on `:11434`.
 All settings are in `config.env`. Key options:
 
 ```bash
-# Models
+# Models (example values; setup-rag-core.sh picks these from RAM/CPU)
 LLM_MODEL=qwen2.5:3b
 FASTEMBED_MODEL=BAAI/bge-base-en-v1.5
 
@@ -718,6 +727,11 @@ FASTEMBED_MODEL=BAAI/bge-base-en-v1.5
 QDRANT_BATCH_SIZE=64
 CHUNK_SIZE=600
 DEFAULT_TOP_K=6
+
+# Parent/child chunking (opt-in; re-ingest with --force after changing)
+PARENT_CHUNKING_ENABLED=false
+PARENT_MAX_CHARS=4000
+PARENT_EXPANSION_ENABLED=false
 
 # Features (enable/disable)
 HYBRID_SEARCH_MODE=native

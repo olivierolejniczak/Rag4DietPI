@@ -154,7 +154,12 @@ def main(argv=None):
             retriever = QdrantBaseline(f"rah_{name}_baseline")
         have = retriever.existing_ids() if args.reuse_index else set()
         if have:
-            pending = [p for p in corpus if point_id(p) not in have]
+            from .baseline import check_reuse
+            pending, mismatched = check_reuse(corpus, have, retriever.existing_text_hashes())
+            if mismatched:
+                raise RuntimeError(
+                    f"existing index {retriever.collection} does not match the corpus for "
+                    f"{len(mismatched)} passage(s) (e.g. {mismatched[0]}); rebuild without --reuse-index")
         else:
             retriever.reset()
         config |= {"retriever": "baseline dense+splade (qdrant rrf)", **retriever.config}

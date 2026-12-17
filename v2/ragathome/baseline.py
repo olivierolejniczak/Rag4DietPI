@@ -6,6 +6,7 @@ lib/hybrid_search.hybrid_search (HTTP, legacy, dense-only) are bypassed on purpo
 benchmark must fail loudly rather than measure a degraded path.
 """
 from contextlib import nullcontext
+import hashlib
 import os
 import sys
 import uuid
@@ -32,6 +33,25 @@ _NS = uuid.UUID("5b0c1f6e-7d1a-4c64-9b5e-2f6a1d3c8e90")
 
 def point_id(doc_id):
     return str(uuid.uuid5(_NS, doc_id))
+
+
+def check_reuse(corpus, have, stored_hashes):
+    """Resume check: return (pending_ids, mismatched_ids) for a reused index.
+
+    An indexed point is reused only when its payload text hash equals the
+    current corpus text. Missing points are pending; stale points are reported
+    separately so the caller can refuse to benchmark on a changed corpus.
+    """
+    pending, mismatched = [], []
+    for doc_id, text in corpus.items():
+        pid = point_id(doc_id)
+        if pid not in have:
+            pending.append(doc_id)
+            continue
+        expected = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if stored_hashes.get(pid) != expected:
+            mismatched.append(doc_id)
+    return pending, mismatched
 
 
 def versions(qdrant_host, cache_dir):
@@ -96,8 +116,28 @@ class QdrantBaseline:
         except Exception:
             return 0
 
+    @staticmethod
+    def _error_is_missing_collection(error):
+        if getattr(error, "status_code", None) == 404:
+            return True
+        text = str(error).lower()
+        return "not found" in text or "doesn't exist" in text or "does not exist" in text
+
+    def _collection_exists(self):
+        try:
+            self._client().get_collection(self.collection)
+            return True
+        except Exception as e:
+            if self._error_is_missing_collection(e):
+                return False
+            raise
+
     def existing_ids(self):
-        """Point ids already in the collection (empty if absent): lets an interrupted indexing resume."""
+        """Point ids already in the collection (empty only when it is absent).
+
+        Errors while listing a non-empty collection are raised: returning an
+        empty set would make the harness reset (delete) a valid collection.
+        """
         ids, offset = set(), None
         try:
             while True:
@@ -106,8 +146,31 @@ class QdrantBaseline:
                 ids.update(str(p.id) for p in points)
                 if offset is None:
                     return ids
-        except Exception:
-            return set()
+        except Exception as e:
+            if self._error_is_missing_collection(e):
+                return set()
+            try:
+                if not self._collection_exists():
+                    return set()
+            except Exception:
+                pass
+            raise RuntimeError(f"cannot list indexed points in {self.collection}: {e}") from e
+
+    def existing_text_hashes(self):
+        """{point_id: sha256(payload text)} for the resume hash check."""
+        hashes, offset = {}, None
+        try:
+            while True:
+                points, offset = self._client().scroll(self.collection, limit=10_000, offset=offset,
+                                                       with_payload=["text"], with_vectors=False)
+                for p in points:
+                    text = (p.payload or {}).get("text")
+                    if isinstance(text, str):
+                        hashes[str(p.id)] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                if offset is None:
+                    return hashes
+        except Exception as e:
+            raise RuntimeError(f"cannot read indexed passage text in {self.collection}: {e}") from e
 
     def embed(self, texts):
         # lib/ default embedding batch (32), as ingest_main uses it; batch_size only groups uploads.

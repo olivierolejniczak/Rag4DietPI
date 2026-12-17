@@ -77,11 +77,14 @@ QUERIES = [
 ]
 
 # File-level lifecycle expectations (CDC 4.4), applied in order after the first ingestion.
+# Executable runner: python3 -m ragathome.lifecycle --out results/lifecycle.json
 LIFECYCLE = [
     {"op": "check", "case": "duplicate", "expect": "notice-a.txt and copies/notice-a-copy.txt indexed once, both paths kept"},
     {"op": "check", "case": "near-duplicate", "expect": "notice-a-near.txt flagged as near duplicate, not removed"},
     {"op": "rename", "src": "rapport-fr.docx", "dst": "archives/rapport-fr.docx",
      "expect": "only the path changes; no re-embedding; old path absent from results and citations"},
+    {"op": "modify", "path": "notice-a-near.txt", "text": "Fictional Pellow kettle notice. Descale every 10 uses. Printed 2030.",
+     "expect": "old passages gone; new content returned"},
     {"op": "delete", "path": "copies/notice-a-copy.txt", "expect": "only that path removed; notice-a.txt still found"},
     {"op": "delete", "path": "notice-a.txt", "expect": "content no longer returned anywhere"},
 ]
@@ -189,7 +192,8 @@ def main(argv=None):
     from .manifest import system_info
     result = {"system": system_info(DATA_DIR), "files_dir": generate(), **check_extraction(),
               "queries": QUERIES, "lifecycle": LIFECYCLE,
-              "not_executed": ["retrieval and generation on these files", "file-level lifecycle (no ingest adapter yet)"]}
+              "lifecycle_runner": "python3 -m ragathome.lifecycle --out results/lifecycle.json",
+              "not_executed": ["retrieval and generation on these files"]}
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
     print(json.dumps({"failed": result["failed"], "timings": result["timings"]}, ensure_ascii=False))

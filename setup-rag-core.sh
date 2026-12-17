@@ -718,6 +718,13 @@ EMBEDDING_DIMENSION=$EMBEDDING_DIM
 CHUNK_SIZE=$CHUNK_SIZE
 CHUNK_OVERLAP=50
 DEFAULT_TOP_K=$TOP_K
+# Parent/child chunking: index child chunks, expand them to the parent section
+# before generation (opt-in; re-ingest with --force after changing).
+PARENT_CHUNKING_ENABLED=false
+PARENT_MAX_CHARS=4000
+PARENT_EXPANSION_ENABLED=false
+# OCR output below this many characters is listed as low confidence.
+OCR_MIN_CHARS=100
 
 # Timeouts
 LLM_TIMEOUT_DEFAULT=$LLM_TIMEOUT

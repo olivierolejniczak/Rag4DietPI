@@ -317,7 +317,22 @@ def parse_document(file_path, strategy="auto", ocr_languages="eng+fra"):
         
         result_text = "\n".join(text_parts)
         metadata["char_count"] = len(result_text)
-        
+
+        # CDC 4.4: record OCR use; flag low-confidence OCR when very little text
+        # came out. Unstructured does not expose a Tesseract confidence score,
+        # so a short OCR result is the practical signal for manual review.
+        image_exts = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff")
+        ocr_used = ext in image_exts or "ocr" in (strategy or "").lower()
+        metadata["ocr_used"] = ocr_used
+        if ocr_used:
+            try:
+                min_chars = int(os.environ.get("OCR_MIN_CHARS", "100"))
+            except ValueError:
+                min_chars = 100
+            metadata["ocr_low_confidence"] = len(result_text.strip()) < min_chars
+        else:
+            metadata["ocr_low_confidence"] = False
+
         return result_text, metadata
 
     except Exception as e:

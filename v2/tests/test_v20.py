@@ -147,6 +147,41 @@ class BaselineGuardTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             QdrantBaseline("documents")
 
+    def test_resume_hash_check(self):
+        import hashlib
+        from ragathome.baseline import check_reuse, point_id
+        corpus = {"a": "alpha", "b": "beta", "c": "gamma"}
+        have = {point_id("a"), point_id("b")}
+        stored = {point_id("a"): hashlib.sha256(b"alpha").hexdigest(),
+                  point_id("b"): hashlib.sha256(b"old beta").hexdigest()}
+        pending, mismatched = check_reuse(corpus, have, stored)
+        self.assertEqual(pending, ["c"])
+        self.assertEqual(mismatched, ["b"])
+
+    def test_existing_ids_missing_collection_vs_error(self):
+        from unittest import mock
+        from ragathome.baseline import QdrantBaseline
+        obj = object.__new__(QdrantBaseline)
+        obj.collection = "rah_test"
+
+        class Missing:
+            def scroll(self, *a, **k):
+                raise ValueError("Collection `rah_test` doesn't exist!")
+
+        with mock.patch.object(obj, "_client", return_value=Missing()):
+            self.assertEqual(obj.existing_ids(), set())
+
+        class Broken:
+            def scroll(self, *a, **k):
+                raise TimeoutError("timeout")
+
+            def get_collection(self, *a, **k):
+                return object()
+
+        with mock.patch.object(obj, "_client", return_value=Broken()):
+            with self.assertRaises(RuntimeError):
+                obj.existing_ids()
+
 
 if __name__ == "__main__":
     unittest.main()

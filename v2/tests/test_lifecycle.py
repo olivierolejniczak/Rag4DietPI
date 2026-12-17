@@ -53,6 +53,31 @@ class DedupLifecycleTest(unittest.TestCase):
         self.assertIsNone(self.dedup.find_duplicate_doc(text))
 
 
+class PayloadLifecycleTest(unittest.TestCase):
+    def test_payload_keeps_parent_versions_and_provenance(self):
+        import ingest_main
+        chunk = {"text": "child text", "type": "text", "char_count": 10,
+                 "parent_id": "p1", "parent_text": "parent section",
+                 "section_path": "H1 -> H2"}
+        payload = ingest_main._build_payload(
+            chunk, 0, "doc.txt", "docs/doc.txt", ["docs/doc.txt"], "h1",
+            "unstructured-x", "smart_chunk:size=500", "model-x")
+        self.assertEqual(payload["parent_id"], "p1")
+        self.assertEqual(payload["parent_text"], "parent section")
+        self.assertEqual(payload["section_path"], "H1 -> H2")
+        self.assertEqual(payload["content_hash"], "h1")
+        self.assertEqual(payload["parser_version"], "unstructured-x")
+        self.assertEqual(payload["chunker_version"], "smart_chunk:size=500")
+        self.assertEqual(payload["embedding_model"], "model-x")
+
+    def test_chunker_version_tracks_parent_flag(self):
+        import ingest_main
+        with mock.patch.dict(os.environ, {"PARENT_CHUNKING_ENABLED": "true"}):
+            self.assertIn("parents=1", ingest_main._chunker_version(500, 50))
+        with mock.patch.dict(os.environ, {"PARENT_CHUNKING_ENABLED": "false"}):
+            self.assertIn("parents=0", ingest_main._chunker_version(500, 50))
+
+
 class ReconcileLifecycleTest(unittest.TestCase):
     def setUp(self):
         import ingest_main

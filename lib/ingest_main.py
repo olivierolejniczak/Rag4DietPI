@@ -267,6 +267,8 @@ def _build_payload(chunk, index, filename, file_path_display, paths, file_hash,
         "embedding_model": embedding_model,
         "content_hash": file_hash,
         "section_path": _chunk_section(chunk),
+        "parent_id": chunk.get("parent_id"),
+        "parent_text": chunk.get("parent_text"),
         "context": chunk.get("context") or None,
         "raptor_layer": chunk.get("raptor_layer"),
         "page_number": chunk.get("page_number"),
@@ -473,7 +475,9 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     if not text or "error" in parse_meta:
         error = parse_meta.get("error", "No text extracted")
         return {"status": "error", "filename": filename, "error": error,
-                "hash": file_hash, "filepath": file_path_display}
+                "hash": file_hash, "filepath": file_path_display,
+                "ocr": parse_meta.get("ocr_used", False),
+                "ocr_low_confidence": parse_meta.get("ocr_low_confidence", False)}
     
     # dedup: Document-level dedup - check if same text content already ingested.
     # CDC 4.4: an identical copy is indexed once; its path is kept as alias of
@@ -507,6 +511,8 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
     # page boundary and tags each chunk with page_number (requires the parser
     # to have inserted page markers, i.e. PAGE_ALIGNED_CHUNKING_ENABLED=true -
     # falls back to plain smart_chunk() output otherwise, see smart_chunker.py).
+    parent_enabled = os.environ.get("PARENT_CHUNKING_ENABLED", "false").lower() == "true"
+    parent_max_chars = _int_env("PARENT_MAX_CHARS", 4000)
     chunker = smart_chunk_paginated if page_aligned_chunking_enabled() else smart_chunk
     chunks = chunker(
         text,
@@ -514,11 +520,15 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
         chunk_overlap=chunk_overlap,
         min_chunk_size=_int_env("MIN_CHUNK_SIZE", 100),
         max_chunk_size=_int_env("MAX_CHUNK_SIZE", 1200),
+        enable_parents=parent_enabled,
+        parent_max_chars=parent_max_chars,
     )
     
     if not chunks:
         return {"status": "empty", "filename": filename, "hash": file_hash,
-                "filepath": file_path_display}
+                "filepath": file_path_display,
+                "ocr": parse_meta.get("ocr_used", False),
+                "ocr_low_confidence": parse_meta.get("ocr_low_confidence", False)}
 
     # title: prepend a readable title line derived from the filename to every
     # chunk's text, so identifying info that only lives in the filename (names,
@@ -663,6 +673,8 @@ def ingest_file(file_path, qdrant_host, collection_name, chunk_size=500, chunk_o
         "hash": file_hash,
         "filepath": file_path_display,
         "near_duplicate_of": near_duplicate_of,
+        "ocr": parse_meta.get("ocr_used", False),
+        "ocr_low_confidence": parse_meta.get("ocr_low_confidence", False),
     }
 
 def ingest_directory(docs_dir, qdrant_host, collection_name, chunk_size=500,
@@ -692,7 +704,8 @@ def ingest_directory(docs_dir, qdrant_host, collection_name, chunk_size=500,
     """
     collection_root = collection_root or docs_dir
     supported = get_supported_extensions()
-    results = {"success": 0, "skipped": 0, "errors": 0, "files": []}
+    results = {"success": 0, "skipped": 0, "errors": 0, "files": [],
+               "ocr_files": 0, "ocr_low_confidence": 0}
 
     # Find all files
     files = []
@@ -753,6 +766,10 @@ def ingest_directory(docs_dir, qdrant_host, collection_name, chunk_size=500,
 
         if result.get("near_duplicate_of"):
             print(f"    [near-duplicate of {result['near_duplicate_of']}] (kept)")
+        if result.get("ocr"):
+            results["ocr_files"] += 1
+            if result.get("ocr_low_confidence"):
+                results["ocr_low_confidence"] += 1
 
     # CDC 4.4 file-level lifecycle sync: deleted/renamed/duplicate paths.
     current_by_hash = {}
@@ -777,6 +794,15 @@ def ingest_directory(docs_dir, qdrant_host, collection_name, chunk_size=500,
         print("\nFiles to retry (extraction failed):")
         for r in failed:
             print(f"  {r['filename']}: {r.get('error', 'unknown')}")
+
+    # CDC 4.4: OCR files counted separately, low-confidence OCR listed.
+    if results["ocr_files"]:
+        print(f"\nOCR files: {results['ocr_files']} "
+              f"(low confidence: {results['ocr_low_confidence']})")
+        for r in results["files"]:
+            if r.get("ocr") and r.get("ocr_low_confidence"):
+                chars = r.get("chars", 0)
+                print(f"  {r['filename']}: low-confidence OCR ({chars} chars)")
 
     return results
 
