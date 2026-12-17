@@ -53,7 +53,13 @@ def _get_dense_embedding(text):
         if resp.status_code == 200:
             _d = resp.json().get("data", [])
             if _d:
-                return _d[0].get("embedding", [])
+                vector = _d[0].get("embedding", [])
+                expected_dim = int(os.environ.get("EMBEDDING_DIMENSION", "0") or 0)
+                if expected_dim and vector and len(vector) != expected_dim:
+                    if os.environ.get("DEBUG", "false").lower() == "true":
+                        print(f"  [HYBRID] Fallback embedding dimension {len(vector)} != {expected_dim}, ignored")
+                    return []
+                return vector
     except Exception:
         pass
     return []

@@ -663,7 +663,8 @@ a reserve): the 1.5b is always fetched; the 3b and 4b are added only if they fit
 Embeddings use FastEmbed with the model set in `FASTEMBED_MODEL` (see System
 Requirements above for the RAM profile choices). llama-swap also serves
 `bge-base-en-v1.5` as `rag-embed`, a dormant fallback that only matches an index
-built with that 768-d model.
+built with that 768-d model. The query code rejects a fallback vector whose
+dimension differs from `EMBEDDING_DIMENSION`, so a mismatch cannot corrupt search.
 
 **Low memory footprint by design.** Because llama-swap loads a model only on the
 first request that needs it and unloads it after an idle TTL, at most one LLM is

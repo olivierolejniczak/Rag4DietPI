@@ -222,8 +222,10 @@ def get_embedding(text, timeout=60, is_query=True):
         except ImportError:
             pass
 
-    # Repli llama-swap (/v1/embeddings). IMPORTANT : rag-embed = bge-base 768-d,
-    # meme espace vectoriel que FastEmbed, sinon la recherche est corrompue.
+    # Repli llama-swap (/v1/embeddings). rag-embed = bge-base 768-d : il ne
+    # correspond qu'a un index construit avec ce modele. Rejeter un vecteur de
+    # mauvaise dimension evite une recherche corrompue si l'index utilise un
+    # autre modele (ex. multilingual-e5-large 1024-d).
     _debug_info["embedding_model"] = config["embed_model"]
     req_timeout = None if timeout == 0 else timeout
     url = config["api_base"].rstrip("/") + "/embeddings"
@@ -237,7 +239,16 @@ def get_embedding(text, timeout=60, is_query=True):
         if resp.status_code == 200:
             data = resp.json().get("data", [])
             if data:
-                return data[0].get("embedding", [])
+                vector = data[0].get("embedding", [])
+                expected_dim = int(os.environ.get("EMBEDDING_DIMENSION", "0") or 0)
+                if expected_dim and vector and len(vector) != expected_dim:
+                    print(
+                        f"[LLM] Fallback embedding dimension {len(vector)} does not match "
+                        f"EMBEDDING_DIMENSION={expected_dim}; ignored",
+                        file=sys.stderr
+                    )
+                    return []
+                return vector
         return []
     except Exception:
         _debug_info["embedding_total_time"] += time.time() - start
@@ -661,51 +672,54 @@ def extract_terms_from_collection():
     
     try:
         from qdrant_client import QdrantClient
+        from collection_utils import list_ingest_collections
         
         qdrant_host = os.environ.get("QDRANT_HOST", "http://localhost:6333")
-        collection = os.environ.get("COLLECTION_NAME", "documents")
+        base_collection = os.environ.get("COLLECTION_NAME", "documents")
         
         client = QdrantClient(url=qdrant_host)
+        collections = list_ingest_collections(client, base_collection)
         
-        # Scroll through points to extract source filenames
-        offset = None
-        while True:
-            results = client.scroll(
-                collection_name=collection,
-                limit=100,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False
-            )
-            points, offset = results
-            
-            if not points:
-                break
-            
-            for point in points:
-                payload = point.payload or {}
-                # Extract from source filename
-                source = payload.get("source", "")
-                if source:
-                    # Get filename without extension
-                    basename = os.path.splitext(os.path.basename(source))[0]
-                    # Split by common separators
-                    parts = re.split(r'[-_\s]+', basename)
-                    for part in parts:
-                        # Keep capitalized words or acronyms
-                        if part and (part[0].isupper() or part.isupper()):
-                            terms.add(part.lower())
+        # Scroll through every per-folder collection (or the base collection)
+        for collection in collections:
+            offset = None
+            while True:
+                results = client.scroll(
+                    collection_name=collection,
+                    limit=100,
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=False
+                )
+                points, offset = results
                 
-                # Extract capitalized words from text
-                text = payload.get("text", "")
-                for word in re.findall(r'\b[A-Z][a-zA-Z]{2,}\b', text):
-                    terms.add(word.lower())
-            
-            if offset is None:
-                break
+                if not points:
+                    break
+                
+                for point in points:
+                    payload = point.payload or {}
+                    # Extract from source filename (fall back to stored filepath)
+                    source = payload.get("source", "") or payload.get("filepath", "")
+                    if source:
+                        # Get filename without extension
+                        basename = os.path.splitext(os.path.basename(source))[0]
+                        # Split by common separators
+                        parts = re.split(r'[-_\s]+', basename)
+                        for part in parts:
+                            # Keep capitalized words or acronyms
+                            if part and (part[0].isupper() or part.isupper()):
+                                terms.add(part.lower())
+                    
+                    # Extract capitalized words from text
+                    text = payload.get("text", "")
+                    for word in re.findall(r'\b[A-Z][a-zA-Z]{2,}\b', text):
+                        terms.add(word.lower())
+                
+                if offset is None:
+                    break
         
         if config["debug"]:
-            print(f"[cache] Extracted {len(terms)} potential terms from collection", file=sys.stderr)
+            print(f"[cache] Extracted {len(terms)} potential terms from {len(collections)} collection(s)", file=sys.stderr)
         
     except Exception as e:
         if config["debug"]:
@@ -1204,7 +1218,13 @@ def get_embedding(text):
         if resp.status_code == 200:
             _d = resp.json().get("data", [])
             if _d:
-                return _d[0].get("embedding", [])
+                vector = _d[0].get("embedding", [])
+                expected_dim = int(os.environ.get("EMBEDDING_DIMENSION", "0") or 0)
+                if expected_dim and vector and len(vector) != expected_dim:
+                    if os.environ.get("DEBUG", "false").lower() == "true":
+                        print(f"  [HYBRID] Fallback embedding dimension {len(vector)} != {expected_dim}, ignored")
+                    return []
+                return vector
     except Exception:
         pass
     return []
@@ -1449,7 +1469,13 @@ def _get_dense_embedding(text):
         if resp.status_code == 200:
             _d = resp.json().get("data", [])
             if _d:
-                return _d[0].get("embedding", [])
+                vector = _d[0].get("embedding", [])
+                expected_dim = int(os.environ.get("EMBEDDING_DIMENSION", "0") or 0)
+                if expected_dim and vector and len(vector) != expected_dim:
+                    if os.environ.get("DEBUG", "false").lower() == "true":
+                        print(f"  [HYBRID] Fallback embedding dimension {len(vector)} != {expected_dim}, ignored")
+                    return []
+                return vector
     except Exception:
         pass
     return []
@@ -1930,8 +1956,10 @@ def get_reranker():
     if _reranker is None:
         try:
             from flashrank import Ranker, RerankRequest
-            model = os.environ.get("RERANK_MODEL", "ms-marco-MiniLM-L-12-v2")
-            _reranker = Ranker(model_name=model)
+            model = os.environ.get("RERANK_MODEL", "rank-T5-flan")
+            cache_dir = os.environ.get("RERANK_CACHE_DIR", "./cache/flashrank")
+            os.makedirs(cache_dir, exist_ok=True)
+            _reranker = Ranker(model_name=model, cache_dir=cache_dir)
         except ImportError:
             _reranker = False
         except Exception:

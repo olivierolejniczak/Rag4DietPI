@@ -192,8 +192,10 @@ def get_embedding(text, timeout=60, is_query=True):
         except ImportError:
             pass
 
-    # Repli llama-swap (/v1/embeddings). IMPORTANT : rag-embed = bge-base 768-d,
-    # meme espace vectoriel que FastEmbed, sinon la recherche est corrompue.
+    # Repli llama-swap (/v1/embeddings). rag-embed = bge-base 768-d : il ne
+    # correspond qu'a un index construit avec ce modele. Rejeter un vecteur de
+    # mauvaise dimension evite une recherche corrompue si l'index utilise un
+    # autre modele (ex. multilingual-e5-large 1024-d).
     _debug_info["embedding_model"] = config["embed_model"]
     req_timeout = None if timeout == 0 else timeout
     url = config["api_base"].rstrip("/") + "/embeddings"
@@ -207,7 +209,16 @@ def get_embedding(text, timeout=60, is_query=True):
         if resp.status_code == 200:
             data = resp.json().get("data", [])
             if data:
-                return data[0].get("embedding", [])
+                vector = data[0].get("embedding", [])
+                expected_dim = int(os.environ.get("EMBEDDING_DIMENSION", "0") or 0)
+                if expected_dim and vector and len(vector) != expected_dim:
+                    print(
+                        f"[LLM] Fallback embedding dimension {len(vector)} does not match "
+                        f"EMBEDDING_DIMENSION={expected_dim}; ignored",
+                        file=sys.stderr
+                    )
+                    return []
+                return vector
         return []
     except Exception:
         _debug_info["embedding_total_time"] += time.time() - start

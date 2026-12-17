@@ -290,51 +290,54 @@ def extract_terms_from_collection():
     
     try:
         from qdrant_client import QdrantClient
+        from collection_utils import list_ingest_collections
         
         qdrant_host = os.environ.get("QDRANT_HOST", "http://localhost:6333")
-        collection = os.environ.get("COLLECTION_NAME", "documents")
+        base_collection = os.environ.get("COLLECTION_NAME", "documents")
         
         client = QdrantClient(url=qdrant_host)
+        collections = list_ingest_collections(client, base_collection)
         
-        # Scroll through points to extract source filenames
-        offset = None
-        while True:
-            results = client.scroll(
-                collection_name=collection,
-                limit=100,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False
-            )
-            points, offset = results
-            
-            if not points:
-                break
-            
-            for point in points:
-                payload = point.payload or {}
-                # Extract from source filename
-                source = payload.get("source", "")
-                if source:
-                    # Get filename without extension
-                    basename = os.path.splitext(os.path.basename(source))[0]
-                    # Split by common separators
-                    parts = re.split(r'[-_\s]+', basename)
-                    for part in parts:
-                        # Keep capitalized words or acronyms
-                        if part and (part[0].isupper() or part.isupper()):
-                            terms.add(part.lower())
+        # Scroll through every per-folder collection (or the base collection)
+        for collection in collections:
+            offset = None
+            while True:
+                results = client.scroll(
+                    collection_name=collection,
+                    limit=100,
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=False
+                )
+                points, offset = results
                 
-                # Extract capitalized words from text
-                text = payload.get("text", "")
-                for word in re.findall(r'\b[A-Z][a-zA-Z]{2,}\b', text):
-                    terms.add(word.lower())
-            
-            if offset is None:
-                break
+                if not points:
+                    break
+                
+                for point in points:
+                    payload = point.payload or {}
+                    # Extract from source filename (fall back to stored filepath)
+                    source = payload.get("source", "") or payload.get("filepath", "")
+                    if source:
+                        # Get filename without extension
+                        basename = os.path.splitext(os.path.basename(source))[0]
+                        # Split by common separators
+                        parts = re.split(r'[-_\s]+', basename)
+                        for part in parts:
+                            # Keep capitalized words or acronyms
+                            if part and (part[0].isupper() or part.isupper()):
+                                terms.add(part.lower())
+                    
+                    # Extract capitalized words from text
+                    text = payload.get("text", "")
+                    for word in re.findall(r'\b[A-Z][a-zA-Z]{2,}\b', text):
+                        terms.add(word.lower())
+                
+                if offset is None:
+                    break
         
         if config["debug"]:
-            print(f"[cache] Extracted {len(terms)} potential terms from collection", file=sys.stderr)
+            print(f"[cache] Extracted {len(terms)} potential terms from {len(collections)} collection(s)", file=sys.stderr)
         
     except Exception as e:
         if config["debug"]:

@@ -725,6 +725,11 @@ PARENT_MAX_CHARS=4000
 PARENT_EXPANSION_ENABLED=false
 # OCR output below this many characters is listed as low confidence.
 OCR_MIN_CHARS=100
+# Guarded table-structure inference for PDFs (slow hi_res pass): opt-in.
+TABLE_STRUCTURE_ENABLED=false
+TABLE_STRUCTURE_MAX_FILE_MB=20
+TABLE_STRUCTURE_GUARD_MULTIPLIER=8
+TABLE_STRUCTURE_GUARD_MAX_IMAGES=50
 
 # Timeouts
 LLM_TIMEOUT_DEFAULT=$LLM_TIMEOUT
@@ -759,7 +764,11 @@ QUERY_NORMALIZE_ENABLED=true
 
 # Post-retrieval
 RERANK_ENABLED=false
-RERANK_MODEL=ms-marco-MiniLM-L-12-v2
+# Cross-encoder used by the gate and optional rerank pass. rank-T5-flan gives
+# calibrated scores for French and guards against low-score web noise.
+RERANK_MODEL=rank-T5-flan
+# Persistent model cache (not /tmp, which is cleared on reboot).
+RERANK_CACHE_DIR=./cache/flashrank
 RERANK_TOP_K=5
 RELEVANCE_FILTER_ENABLED=true
 RELEVANCE_THRESHOLD=0.3

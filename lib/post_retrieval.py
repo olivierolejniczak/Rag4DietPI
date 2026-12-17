@@ -17,8 +17,10 @@ def get_reranker():
     if _reranker is None:
         try:
             from flashrank import Ranker, RerankRequest
-            model = os.environ.get("RERANK_MODEL", "ms-marco-MiniLM-L-12-v2")
-            _reranker = Ranker(model_name=model)
+            model = os.environ.get("RERANK_MODEL", "rank-T5-flan")
+            cache_dir = os.environ.get("RERANK_CACHE_DIR", "./cache/flashrank")
+            os.makedirs(cache_dir, exist_ok=True)
+            _reranker = Ranker(model_name=model, cache_dir=cache_dir)
         except ImportError:
             _reranker = False
         except Exception:
