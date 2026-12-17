@@ -67,3 +67,8 @@ cache/fastembed/
 # Test outputs
 test_results/
 evaluation_results/
+
+# Local tooling artifacts (not part of the project)
+.boost/
+.claude/
+recommendations.toml

@@ -191,7 +191,7 @@ def detect_language(text):
     
     return 'fr' if fr_count >= en_count else 'en'
 
-def correct_word(word, speller):
+def correct_word(word, speller, protect_proper_noun=False):
     """Correct a single word"""
     if not word or len(word) < 3:
         return word
@@ -208,6 +208,11 @@ def correct_word(word, speller):
     
     # Skip words with digits
     if any(c.isdigit() for c in word):
+        return word
+    
+    # Do not rewrite a capitalized word in the middle of a sentence:
+    # it is usually a proper noun (e.g. "Caen" would become "Cane").
+    if protect_proper_noun and word[0].isupper():
         return word
     
     try:
@@ -251,12 +256,16 @@ def correct_text(text, lang=None):
     # Split into words and correct
     words = re.findall(r'\b\w+\b|\W+', text)
     corrected = []
+    sentence_start = True
     
     for word in words:
         if re.match(r'^\w+$', word):
-            corrected.append(correct_word(word, speller))
+            corrected.append(correct_word(word, speller, protect_proper_noun=not sentence_start))
+            sentence_start = False
         else:
             corrected.append(word)
+            if re.search(r'[.!?]\s*$', word) or '\n' in word:
+                sentence_start = True
     
     return ''.join(corrected)
 
