@@ -17,7 +17,7 @@ import time
 # Add lib to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from llm_helper import llm_generate, get_embedding, get_debug_info, reset_debug_info
+from llm_helper import llm_generate, get_embedding, get_debug_info, reset_debug_info, _resolve_model
 from query_enhancement import (
     generate_hyde_document, generate_stepback_query, decompose_query, classify_query,
     generate_hypothetical_title, rewrite_query_multi, collect_query_variants,
@@ -26,7 +26,7 @@ from query_enhancement import (
 )
 from hybrid_search import hybrid_search, hybrid_search_all_collections, get_hybrid_mode
 from collection_utils import collection_for_source
-from post_retrieval import rerank_chunks, crag_process, apply_rse, expand_context_window, apply_diversity_filter
+from post_retrieval import rerank_chunks, crag_process, apply_rse, expand_context_window, apply_diversity_filter, resolve_parents
 from generation import generate_answer, verify_grounding, is_non_answer
 from quality_ledger import QualityLedger, compute_retrieval_confidence, compute_answer_coverage, compute_entity_coverage
 from memory import ConversationMemory
@@ -72,6 +72,7 @@ def get_config():
         "web_search_enabled": os.environ.get("WEB_SEARCH_ENABLED", "true").lower() == "true",
         "rse_enabled": os.environ.get("RSE_ENABLED", "false").lower() == "true",
         "context_window_enabled": os.environ.get("CONTEXT_WINDOW_ENABLED", "false").lower() == "true",
+        "parent_expansion_enabled": os.environ.get("PARENT_EXPANSION_ENABLED", "false").lower() == "true",
         "diversity_filter_enabled": os.environ.get("DIVERSITY_FILTER_ENABLED", "false").lower() == "true",
         "grounding_check_enabled": os.environ.get("GROUNDING_CHECK_ENABLED", "false").lower() == "true",
         "citations_enabled": os.environ.get("CITATIONS_ENABLED", "false").lower() == "true",
@@ -81,6 +82,10 @@ def get_config():
         "abstention_enabled": os.environ.get("ABSTENTION_ENABLED", "true").lower() == "true",
         # adaptive: escalating cascade (rag -> multipass -> web -> full) driven by confidence
         "adaptive_enabled": os.environ.get("ADAPTIVE_ENABLED", "false").lower() == "true",
+        # adaptive gate: FlashRank cross-encoder scoring, separate from the
+        # optional post-retrieval rerank pass (RERANK_ENABLED). Set false to
+        # skip it and fall back to the lexical heuristic.
+        "gate_rerank_enabled": os.environ.get("ADAPTIVE_GATE_RERANK_ENABLED", "true").lower() == "true",
         
         # multipass: Multi-pass retrieval flags
         "hypothetical_title_enabled": os.environ.get("HYPOTHETICAL_TITLE_ENABLED", "false").lower() == "true",
@@ -219,6 +224,8 @@ def _retrieve(query, config, verbose):
         chunks = apply_diversity_filter(chunks, config["diversity_threshold"])
     if config["context_window_enabled"]:
         chunks = expand_context_window(chunks, config["context_window_size"])
+    if config["parent_expansion_enabled"]:
+        chunks = resolve_parents(chunks)
     if config["rse_enabled"]:
         chunks = apply_rse(query, chunks)
 
@@ -260,14 +267,17 @@ def _add_web_chunks(chunks, web_results):
 def _gate_score(query, chunks, config):
     """Escalation/abstention gate: a semantic relevance score in [0, 1].
 
-    Uses the cross-encoder reranker (FlashRank): fast, deterministic and
-    discriminating (relevant top chunk ~0.7-0.9, off-topic ~0.0). It replaces
-    the old rank-based lexical heuristic, which saturated near 0.8 for every
-    query and defeated escalation. Reorders chunks in place so the best evidence
-    leads answer generation.
+    Uses the cross-encoder reranker (FlashRank) when gate reranking is enabled
+    (default): fast, deterministic and discriminating (relevant top chunk
+    ~0.7-0.9, off-topic ~0.0). It replaces the old rank-based lexical heuristic,
+    which saturated near 0.8 for every query and defeated escalation. Set
+    ADAPTIVE_GATE_RERANK_ENABLED=false to skip it and use the lexical fallback.
+    Reorders chunks in place so the best evidence leads answer generation.
     """
     if not chunks:
         return 0.0
+    if not config.get("gate_rerank_enabled", True):
+        return compute_retrieval_confidence(chunks)
     ranked = rerank_chunks(query, chunks, top_k=len(chunks))
     scored = [c for c in (ranked or []) if isinstance(c, dict) and "rerank_score" in c]
     if not scored:
@@ -348,13 +358,26 @@ def main(query):
     # answer is never served for a full/deep query (and vice versa).
     import hashlib
     _cache_sig = "|".join([
-        os.environ.get("LLM_MODEL", ""),
+        _resolve_model(),
         str(config["num_predict"]),
         str(config["max_context_chars"]),
+        str(config["top_k"]),
+        str(config["rerank_top_k"]),
+        str(config["source"]),
+        str(config["citations_enabled"]),
         str(config["hyde_enabled"]),
         str(config["crag_enabled"]),
         str(config["rerank_enabled"]),
         str(config["multipass_enabled"]),
+        str(config["web_search_enabled"]),
+        str(config["adaptive_enabled"]),
+        str(config["gate_rerank_enabled"]),
+        str(config["max_tier"]),
+        str(config["tier_escalation_enabled"]),
+        str(config["sparse_enabled"]),
+        str(config["hybrid_mode"]),
+        os.environ.get("ANSWER_LANG", "fr"),
+        os.environ.get("TEMPERATURE", ""),
         os.environ.get("QUERY_MODE_ACTIVE", ""),
     ])
     config_hash = hashlib.md5(_cache_sig.encode()).hexdigest()[:12]

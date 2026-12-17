@@ -1312,6 +1312,7 @@ def get_client():
             grpc_port=config["grpc_port"],
             prefer_grpc=True,
             timeout=30,
+            check_compatibility=False,
         )
         
         # Test connection

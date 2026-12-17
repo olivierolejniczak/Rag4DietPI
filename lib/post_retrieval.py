@@ -152,13 +152,16 @@ def apply_rse(query, chunks):
     return result
 
 def expand_context_window(chunks, window_size=1):
-    """Fetch surrounding chunks for context."""
+    """Fetch surrounding chunks for context.
+
+    Uses each chunk's own collection and document key (filepath, or source for
+    older payloads) so neighbour lookup works across per-folder collections.
+    """
     if window_size == 0 or not chunks:
         return chunks
     
     import requests
     qdrant = os.environ.get("QDRANT_HOST", "http://localhost:6333")
-    collection = os.environ.get("COLLECTION_NAME", "documents")
     
     expanded = []
     seen_ids = set()
@@ -173,12 +176,18 @@ def expand_context_window(chunks, window_size=1):
             continue
         seen_ids.add(chunk_id)
         
-        source = chunk.get("source", "")
-        chunk_idx = chunk.get("chunk_index", -1)
+        file_ref = chunk.get("filepath") or chunk.get("source", "")
+        file_key = "filepath" if chunk.get("filepath") else "source"
+        try:
+            chunk_idx = int(chunk.get("chunk_index", -1))
+        except (TypeError, ValueError):
+            chunk_idx = -1
         
-        if not source or chunk_idx < 0:
+        if not file_ref or chunk_idx < 0:
             expanded.append(chunk)
             continue
+        
+        collection = chunk.get("collection") or os.environ.get("COLLECTION_NAME", "documents")
         
         try:
             neighbor_texts = []
@@ -192,7 +201,7 @@ def expand_context_window(chunks, window_size=1):
                     json={
                         "filter": {
                             "must": [
-                                {"key": "source", "match": {"value": source}},
+                                {"key": file_key, "match": {"value": file_ref}},
                                 {"key": "chunk_index", "match": {"value": chunk_idx + offset}}
                             ]
                         },
@@ -251,5 +260,46 @@ def apply_diversity_filter(chunks, threshold=0.85):
         
         if not is_duplicate:
             filtered.append(chunk)
-    
+
     return filtered
+
+
+def resolve_parents(chunks):
+    """parent/child: swap each chunk's text for its parent section's text.
+
+    Rerank/CRAG scoring already happened against the precise child text
+    (kept in "child_text"/"rerank_score" etc.) - this only runs right before
+    context assembly, to trade retrieval precision for generation recall.
+    Chunks lacking a parent_id (old collections, or ingested with
+    PARENT_CHUNKING_ENABLED=false) pass through unchanged.
+
+    Also collapses multiple children that share the same parent_id into a
+    single context block, so one section isn't injected twice when two
+    neighboring children both make the top-k (see also apply_diversity_filter).
+    """
+    if not chunks:
+        return chunks
+
+    resolved = []
+    seen_parent_ids = set()
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            resolved.append(chunk)
+            continue
+
+        parent_id = chunk.get("parent_id")
+        parent_text = chunk.get("parent_text")
+        if not parent_id or not parent_text:
+            resolved.append(chunk)
+            continue
+
+        if parent_id in seen_parent_ids:
+            continue
+        seen_parent_ids.add(parent_id)
+
+        new_chunk = chunk.copy()
+        new_chunk["child_text"] = chunk.get("text", "")
+        new_chunk["text"] = parent_text
+        resolved.append(new_chunk)
+
+    return resolved

@@ -142,7 +142,7 @@ def verify_grounding(answer, chunks, threshold=0.5):
         
         overlap = len(sentence_words & chunk_words) / max(len(sentence_words), 1)
         
-        if overlap >= 0.5:
+        if overlap >= threshold:
             grounded_count += 1
         else:
             ungrounded.append(sentence)

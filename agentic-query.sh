@@ -47,7 +47,7 @@ while [[ $# -gt 0 ]]; do
             export MULTIPASS_ENABLED=false STEPBACK_ENABLED=false
             export ADAPTIVE_ENABLED=false
             export NUM_PREDICT=${NUM_PREDICT_ULTRAFAST:-400}
-            export LLM_TIMEOUT=${LLM_TIMEOUT_ULTRAFAST:-90}
+            export LLM_TIMEOUT_OVERRIDE=${LLM_TIMEOUT_ULTRAFAST:-90}
             shift ;;
         --full)
             MODE="full"
@@ -56,7 +56,7 @@ while [[ $# -gt 0 ]]; do
             export HYPOTHETICAL_TITLE_ENABLED=true QUERY_REWRITE_ENABLED=true
             export ADAPTIVE_ENABLED=false
             export NUM_PREDICT=${NUM_PREDICT_FULL:-1200}
-            export LLM_TIMEOUT=${LLM_TIMEOUT_FULL:-0}
+            export LLM_TIMEOUT_OVERRIDE=${LLM_TIMEOUT_FULL:-0}
             shift ;;
         --debug) DEBUG_FLAG="--debug"; export DEBUG=true VERBOSE=true; shift ;;
         --multipass) export MULTIPASS_ENABLED=true; shift ;;

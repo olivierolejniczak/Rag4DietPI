@@ -200,10 +200,16 @@ def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=Non
                 "rrf_score": score,
                 "text": text,
                 "source": payload.get("source", ""),
+                "filepath": payload.get("filepath", ""),
+                "chunk_index": payload.get("chunk_index"),
+                "collection": collection or os.environ.get("COLLECTION_NAME", "documents"),
                 "filename": payload.get("filename", "unknown"),
                 "section": payload.get("section", ""),
                 "chunk_type": payload.get("chunk_type", "chunk"),
                 "parser": payload.get("parser", "unknown"),
+                "parent_id": payload.get("parent_id"),
+                "parent_text": payload.get("parent_text"),
+                "section_path": payload.get("section_path"),
             })
     
     return results

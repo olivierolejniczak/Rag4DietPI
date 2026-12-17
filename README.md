@@ -264,15 +264,17 @@ The system doesn't blindly run every stage. Between levels it stops and asks
 and no human in the loop:
 
 1. **Before answering — is the retrieved evidence relevant enough?**
-   After each retrieval stage the system scores the chunks it found with a
-   **confidence score** that blends two signals: (a) how much the question's own
-   words actually appear in the retrieved passages (lexical overlap), and (b) the
-   search engine's own similarity/ranking score for those passages. If that blended
-   score clears the bar (`ESCALATE_CONFIDENCE_MIN`, default **0.35**), the evidence
-   is judged sufficient and the cascade stops climbing. If it's below the bar, the
-   system escalates to the next, more expensive retrieval level
+   After each retrieval stage the system scores the chunks it found with the
+   FlashRank cross-encoder relevance score (0..1: a relevant top chunk is about
+   0.7–0.9, off-topic about 0.0), adjusted by how many of the question's own
+   identifying words appear in the top evidence. If that score clears the bar
+   (`ESCALATE_CONFIDENCE_MIN`, default **0.35**), the evidence is judged
+   sufficient and the cascade stops climbing. If it's below the bar, the system
+   escalates to the next, more expensive retrieval level
    (**RAG → +multi-pass query rewriting → +web search → full**), keeping the best
-   result found so far at each step.
+   result found so far at each step. This scoring gate uses the cross-encoder
+   even when `RERANK_ENABLED=false`; set `ADAPTIVE_GATE_RERANK_ENABLED=false` to
+   skip it and use the lexical confidence fallback instead.
 
 2. **After answering — is the answer actually grounded in that evidence?**
    Once the model drafts an answer, a **grounding check** (the `REFLECTION_ENABLED`
@@ -525,7 +527,7 @@ box described above — no GPU. Treat them as order-of-magnitude, not guarantees
 | **Retrieval only** (`--rag-only`) | **~3 s / query** | Hybrid dense+sparse search + Qdrant RRF fusion over the collection. |
 | **End-to-end answer** (`--ultrafast`, 1.5B) | **~25 s / query** | Includes generation; produces a correct, grounded answer (French corpus). |
 | End-to-end answer (`--full`, 4B + CRAG) | minutes | Deepest tier, optional web fallback. |
-| Reranking (if `RERANK_ENABLED=true`) | **+~6 s / query** | ~1000× the raw retrieval cost, and it *lowered* accuracy in benchmarks — hence off by default (see below). |
+| Reranking (optional pass, if `RERANK_ENABLED=true`) | **+~6 s / query** | ~1000× the raw retrieval cost, and it *lowered* accuracy in benchmarks — hence off by default (see below). The adaptive gate still uses the cross-encoder for scoring unless `ADAPTIVE_GATE_RERANK_ENABLED=false`. |
 
 The practical takeaway: **retrieval is fast and cheap; the LLM is the slow part**,
 which is exactly why the cascade tries to answer at the smallest tier that works
@@ -667,16 +669,23 @@ way to operate and test the backend without touching the CLI:
 
 ### Services & endpoints
 
-Once the stack is up (`./status.sh`), these local endpoints are available:
+Once the stack is up (`./status.sh`), these endpoints are available from any
+device on the LAN (replace `<host>` with the machine's LAN IP, for example
+`192.168.1.180`):
 
 | Service | URL | Purpose |
 |---------|-----|---------|
-| **llama-swap** — UI | `http://localhost:11434/ui/` | Models, playground, activity, metrics, logs |
-| **llama-swap** — API | `http://localhost:11434/v1` | OpenAI-compatible API the pipeline calls |
-| **Qdrant** — dashboard | `http://localhost:6333/dashboard` | Browse collections/points, run queries |
-| **Qdrant** — REST / gRPC | `http://localhost:6333` / `:6334` | Vector DB API (gRPC is the fast path) |
-| **SearXNG** | `http://localhost:8085` | Private metasearch for web-fallback (CRAG) |
+| **llama-swap** — UI | `http://<host>:11434/ui/` | Models, playground, activity, metrics, logs |
+| **llama-swap** — API | `http://<host>:11434/v1` | OpenAI-compatible API the pipeline calls |
+| **Qdrant** — dashboard | `http://<host>:6333/dashboard` | Browse collections/points, run queries |
+| **Qdrant** — REST / gRPC | `http://<host>:6333` / `:6334` | Vector DB API (gRPC is the fast path) |
+| **SearXNG** | `http://<host>:8085` | Private metasearch for web-fallback (CRAG) |
 | **llama-server** | *internal, dynamic port* | llama.cpp workers — spawned/torn down by llama-swap on `127.0.0.1`, not exposed directly |
+
+**Demo mode: no authentication.** Qdrant, llama-swap and SearXNG listen on
+`0.0.0.0` with no authentication, so any device on the LAN can use them. Allow TCP
+ports `6333`, `6334`, `11434` and `8085` in the host firewall. Do not expose these
+ports to the internet.
 
 Ports come from `config.env` (`QDRANT_HOST`, `SEARXNG_URL`, `LLM_API_BASE`); the
 table shows the defaults. The `llama-server` worker port is assigned dynamically
@@ -702,6 +711,7 @@ DEFAULT_TOP_K=6
 # Features (enable/disable)
 HYBRID_SEARCH_MODE=native
 RERANK_ENABLED=false
+ADAPTIVE_GATE_RERANK_ENABLED=true
 CRAG_ENABLED=false
 REFLECTION_ENABLED=true
 
@@ -719,7 +729,8 @@ way that worked best when actually measured on this machine (see the opt-in
 | Setting | Default | In plain terms |
 |---------|---------|----------------|
 | `HYBRID_SEARCH_MODE` | `native` | The system searches two ways at once — by **meaning** and by **exact keywords** — and has to merge the two result lists. `native` means the database (Qdrant) does that merging itself, which is the fast way. **Leave it on.** |
-| `RERANK_ENABLED` | `false` | An optional extra step that re-sorts the search results with a second, heavier model. It sounds helpful, but in testing it **made answers slightly *worse* while making every query dramatically slower** (seconds instead of milliseconds). So it's **off**. Only turn it on if you test your own documents and see it actually help. |
+| `RERANK_ENABLED` | `false` | An optional extra step that re-sorts the search results with a second, heavier model. It sounds helpful, but in testing it **made answers slightly *worse* while making every query dramatically slower** (seconds instead of milliseconds). So it's **off**. Only turn it on if you test your own documents and see it actually help. This controls the post-retrieval re-rank pass only. |
+| `ADAPTIVE_GATE_RERANK_ENABLED` | `true` | The adaptive cascade uses the same FlashRank cross-encoder to score evidence at each tier, even when `RERANK_ENABLED=false`. Set it to `false` to skip that scoring call and fall back to the lexical heuristic. |
 | `CRAG_ENABLED` | `false` | "If my own documents don't have the answer, go search the **web** instead." Useful sometimes, but it makes queries slower and depends on an internet search working well — so it's **off by default** to keep things fast and fully offline. You can switch it on for a single question with `--full`. |
 | `REFLECTION_ENABLED` | `true` | A quick **self-check**: after writing an answer, the system verifies the answer is really backed by your documents and isn't made up. If it looks shaky, it automatically **retries with a smarter (bigger) model** instead of trusting the first draft. It's cheap and catches hallucinations, so it's **on** — the one quality feature worth having by default. |
 
@@ -739,8 +750,8 @@ the defaults it ships with are:
 | Result format | HTML **+ JSON** | JSON is enabled so the RAG pipeline can read results programmatically. |
 | Default language | `fr-FR` | Matches the French-first use case (`ANSWER_LANG=fr`); change it to your language. |
 | Safe search | `0` (off) | No result filtering. |
-| Rate limiter | off | Fine because it's local and only *you* query it. |
-| Port | `8085` (host) → `8080` (container) | Reachable at `http://localhost:8085`. |
+| Rate limiter | off | Demo setup: any LAN device can query this instance. |
+| Port | `8085` (host) → `8080` (container) | Reachable on the LAN at `http://<host>:8085`. |
 
 All of this lives in `setup-rag-core.sh` and is written once to
 `settings.yml`; you never have to configure a search provider by hand.

@@ -1362,6 +1362,9 @@ def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=Non
                 "rrf_score": score,
                 "text": text,
                 "source": payload.get("source", ""),
+                "filepath": payload.get("filepath", ""),
+                "chunk_index": payload.get("chunk_index"),
+                "collection": collection or os.environ.get("COLLECTION_NAME", "documents"),
                 "filename": payload.get("filename", "unknown"),
                 "section": payload.get("section", ""),
                 "chunk_type": payload.get("chunk_type", "chunk"),
@@ -1573,6 +1576,9 @@ def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
                     "rrf_score": point.score,
                     "text": text,
                     "source": payload.get("source", ""),
+                    "filepath": payload.get("filepath", ""),
+                    "chunk_index": payload.get("chunk_index"),
+                    "collection": collection_name,
                     "filename": payload.get("filename", "unknown"),
                     "section": payload.get("section", ""),
                     "chunk_type": payload.get("chunk_type", "chunk"),
@@ -1669,6 +1675,9 @@ def _hybrid_search_http(query, top_k=5, hyde_embedding=None, collection=None):
                     "rrf_score": point.get("score", 0),
                     "text": text,
                     "source": payload.get("source", ""),
+                    "filepath": payload.get("filepath", ""),
+                    "chunk_index": payload.get("chunk_index"),
+                    "collection": collection_name,
                     "filename": payload.get("filename", "unknown"),
                     "section": payload.get("section", ""),
                     "chunk_type": payload.get("chunk_type", "chunk"),
@@ -1946,13 +1955,16 @@ def apply_rse(query, chunks):
     return result
 
 def expand_context_window(chunks, window_size=1):
-    """Fetch surrounding chunks for context."""
+    """Fetch surrounding chunks for context.
+
+    Uses each chunk's own collection and document key (filepath, or source for
+    older payloads) so neighbour lookup works across per-folder collections.
+    """
     if window_size == 0 or not chunks:
         return chunks
     
     import requests
     qdrant = os.environ.get("QDRANT_HOST", "http://localhost:6333")
-    collection = os.environ.get("COLLECTION_NAME", "documents")
     
     expanded = []
     seen_ids = set()
@@ -1967,12 +1979,18 @@ def expand_context_window(chunks, window_size=1):
             continue
         seen_ids.add(chunk_id)
         
-        source = chunk.get("source", "")
-        chunk_idx = chunk.get("chunk_index", -1)
+        file_ref = chunk.get("filepath") or chunk.get("source", "")
+        file_key = "filepath" if chunk.get("filepath") else "source"
+        try:
+            chunk_idx = int(chunk.get("chunk_index", -1))
+        except (TypeError, ValueError):
+            chunk_idx = -1
         
-        if not source or chunk_idx < 0:
+        if not file_ref or chunk_idx < 0:
             expanded.append(chunk)
             continue
+        
+        collection = chunk.get("collection") or os.environ.get("COLLECTION_NAME", "documents")
         
         try:
             neighbor_texts = []
@@ -1986,7 +2004,7 @@ def expand_context_window(chunks, window_size=1):
                     json={
                         "filter": {
                             "must": [
-                                {"key": "source", "match": {"value": source}},
+                                {"key": file_key, "match": {"value": file_ref}},
                                 {"key": "chunk_index", "match": {"value": chunk_idx + offset}}
                             ]
                         },
@@ -2237,7 +2255,7 @@ def verify_grounding(answer, chunks, threshold=0.5):
         
         overlap = len(sentence_words & chunk_words) / max(len(sentence_words), 1)
         
-        if overlap >= 0.5:
+        if overlap >= threshold:
             grounded_count += 1
         else:
             ungrounded.append(sentence)
@@ -4313,7 +4331,7 @@ import time
 # Add lib to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from llm_helper import llm_generate, get_embedding, get_debug_info, reset_debug_info
+from llm_helper import llm_generate, get_embedding, get_debug_info, reset_debug_info, _resolve_model
 from query_enhancement import (
     generate_hyde_document, generate_stepback_query, decompose_query, classify_query,
     generate_hypothetical_title, rewrite_query_multi, collect_query_variants,
@@ -4378,6 +4396,10 @@ def get_config():
         "abstention_enabled": os.environ.get("ABSTENTION_ENABLED", "true").lower() == "true",
         # adaptive: escalating cascade (rag -> multipass -> web -> full) driven by confidence
         "adaptive_enabled": os.environ.get("ADAPTIVE_ENABLED", "false").lower() == "true",
+        # adaptive gate: FlashRank cross-encoder scoring, separate from the
+        # optional post-retrieval rerank pass (RERANK_ENABLED). Set false to
+        # skip it and fall back to the lexical heuristic.
+        "gate_rerank_enabled": os.environ.get("ADAPTIVE_GATE_RERANK_ENABLED", "true").lower() == "true",
         
         # multipass: Multi-pass retrieval flags
         "hypothetical_title_enabled": os.environ.get("HYPOTHETICAL_TITLE_ENABLED", "false").lower() == "true",
@@ -4559,14 +4581,17 @@ def _add_web_chunks(chunks, web_results):
 def _gate_score(query, chunks, config):
     """Escalation/abstention gate: a semantic relevance score in [0, 1].
 
-    Uses the cross-encoder reranker (FlashRank): fast, deterministic and
-    discriminating (relevant top chunk ~0.7-0.9, off-topic ~0.0). It replaces
-    the old rank-based lexical heuristic, which saturated near 0.8 for every
-    query and defeated escalation. Reorders chunks in place so the best evidence
-    leads answer generation.
+    Uses the cross-encoder reranker (FlashRank) when gate reranking is enabled
+    (default): fast, deterministic and discriminating (relevant top chunk
+    ~0.7-0.9, off-topic ~0.0). It replaces the old rank-based lexical heuristic,
+    which saturated near 0.8 for every query and defeated escalation. Set
+    ADAPTIVE_GATE_RERANK_ENABLED=false to skip it and use the lexical fallback.
+    Reorders chunks in place so the best evidence leads answer generation.
     """
     if not chunks:
         return 0.0
+    if not config.get("gate_rerank_enabled", True):
+        return compute_retrieval_confidence(chunks)
     ranked = rerank_chunks(query, chunks, top_k=len(chunks))
     scored = [c for c in (ranked or []) if isinstance(c, dict) and "rerank_score" in c]
     if not scored:
@@ -4647,13 +4672,26 @@ def main(query):
     # answer is never served for a full/deep query (and vice versa).
     import hashlib
     _cache_sig = "|".join([
-        os.environ.get("LLM_MODEL", ""),
+        _resolve_model(),
         str(config["num_predict"]),
         str(config["max_context_chars"]),
+        str(config["top_k"]),
+        str(config["rerank_top_k"]),
+        str(config["source"]),
+        str(config["citations_enabled"]),
         str(config["hyde_enabled"]),
         str(config["crag_enabled"]),
         str(config["rerank_enabled"]),
         str(config["multipass_enabled"]),
+        str(config["web_search_enabled"]),
+        str(config["adaptive_enabled"]),
+        str(config["gate_rerank_enabled"]),
+        str(config["max_tier"]),
+        str(config["tier_escalation_enabled"]),
+        str(config["sparse_enabled"]),
+        str(config["hybrid_mode"]),
+        os.environ.get("ANSWER_LANG", "fr"),
+        os.environ.get("TEMPERATURE", ""),
         os.environ.get("QUERY_MODE_ACTIVE", ""),
     ])
     config_hash = hashlib.md5(_cache_sig.encode()).hexdigest()[:12]
@@ -5060,7 +5098,7 @@ while [[ $# -gt 0 ]]; do
             export MULTIPASS_ENABLED=false STEPBACK_ENABLED=false
             export ADAPTIVE_ENABLED=false
             export NUM_PREDICT=${NUM_PREDICT_ULTRAFAST:-400}
-            export LLM_TIMEOUT=${LLM_TIMEOUT_ULTRAFAST:-90}
+            export LLM_TIMEOUT_OVERRIDE=${LLM_TIMEOUT_ULTRAFAST:-90}
             shift ;;
         --full)
             MODE="full"
@@ -5069,7 +5107,7 @@ while [[ $# -gt 0 ]]; do
             export HYPOTHETICAL_TITLE_ENABLED=true QUERY_REWRITE_ENABLED=true
             export ADAPTIVE_ENABLED=false
             export NUM_PREDICT=${NUM_PREDICT_FULL:-1200}
-            export LLM_TIMEOUT=${LLM_TIMEOUT_FULL:-0}
+            export LLM_TIMEOUT_OVERRIDE=${LLM_TIMEOUT_FULL:-0}
             shift ;;
         --debug) DEBUG_FLAG="--debug"; export DEBUG=true VERBOSE=true; shift ;;
         --multipass) export MULTIPASS_ENABLED=true; shift ;;

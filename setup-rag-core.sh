@@ -283,11 +283,13 @@ else
         QDRANT_ENV_OPTS="-e QDRANT__STORAGE__ON_DISK_PAYLOAD=true"
     fi
     
+    # Demo setup: bind 0.0.0.0 so any device on the LAN can reach Qdrant.
+    # No API key is configured; do not expose these ports to the internet.
     docker run -d \
         --name "$QDRANT_CONTAINER_NAME" \
         --restart unless-stopped \
-        -p ${QDRANT_PORT}:6333 \
-        -p ${QDRANT_GRPC_PORT}:6334 \
+        -p 0.0.0.0:${QDRANT_PORT}:6333 \
+        -p 0.0.0.0:${QDRANT_GRPC_PORT}:6334 \
         -v "${QDRANT_DATA_DIR}:/qdrant/storage" \
         $QDRANT_ENV_OPTS \
         "$QDRANT_IMAGE"
@@ -390,10 +392,13 @@ if docker ps -a --format '{{.Names}}' | grep -q "^${SEARXNG_CONTAINER_NAME}$"; t
     fi
 else
     log_info "Creating SearXNG container..."
+    # Demo setup: bind 0.0.0.0 so any device on the LAN can reach SearXNG.
+    # The limiter is off and there is no authentication; do not expose this port
+    # to the internet.
     docker run -d \
         --name "$SEARXNG_CONTAINER_NAME" \
         --restart unless-stopped \
-        -p ${SEARXNG_PORT}:8080 \
+        -p 0.0.0.0:${SEARXNG_PORT}:8080 \
         -v "${SEARXNG_DATA_DIR}:/etc/searxng" \
         -e SEARXNG_BASE_URL="http://localhost:${SEARXNG_PORT}/" \
         "$SEARXNG_IMAGE"
@@ -761,7 +766,11 @@ CRAG_THRESHOLD=0.4
 # chunk scores ~0.7-0.9, off-topic ~0.0. Escalates while it stays below
 # ESCALATE_CONFIDENCE_MIN, keeping the best result at each tier. Pinned modes
 # (--full/--ultrafast/--rag-only/--web-only) and --no-adaptive disable it.
+# The gate cross-encoder runs even when RERANK_ENABLED=false (that knob controls
+# only the optional post-retrieval re-rank pass). Set this false to skip the
+# gate cross-encoder and use the lexical heuristic instead.
 ADAPTIVE_ENABLED=true
+ADAPTIVE_GATE_RERANK_ENABLED=true
 # Escalate to the next tier while the gate score is below this.
 ESCALATE_CONFIDENCE_MIN=0.35
 # Abstain only if the best tier stays below this (answer whenever a minimally
