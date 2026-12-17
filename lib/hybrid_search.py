@@ -10,6 +10,7 @@ Falls back to legacy Python RRF when sparse vectors unavailable.
 import os
 import sys
 import re
+import unicodedata
 import requests
 
 # Ensure lib directory is in path for relative imports
@@ -363,12 +364,48 @@ def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=Non
     from hybrid_search_legacy import hybrid_search as legacy_search
     return legacy_search(query, top_k, alpha, hyde_embedding, collection)
 
-def _rank_by_best_collection(chunks):
+_ANCHOR_STOPWORDS = set("""
+le la les un une des du de au aux et ou mais donc or ni car que qui quoi quel
+quelle quels quelles est sont etre sur sous dans avec sans pour par vers chez
+entre plus moins tres comment pourquoi quand combien fait faire faut peut
+the what how who where when which does do is are of to in on for and
+""".split())
+_ANCHOR_BONUS = 0.10
+_ANCHOR_MIN_RATIO = 0.5
+
+def _match_tokens(text):
+    """Lowercase, unaccented alphanumeric tokens for filename/path matching."""
+    text = unicodedata.normalize("NFKD", text or "")
+    text = text.encode("ascii", "ignore").decode().lower()
+    return set(re.findall(r"[a-z0-9]+", text))
+
+def _anchor_ratio(query, items):
+    """Share of a collection's top chunks whose filename/path names a query term."""
+    if not query:
+        return 0.0
+    query_tokens = {
+        t for t in _match_tokens(query)
+        if len(t) >= 3 and t not in _ANCHOR_STOPWORDS
+    }
+    if not query_tokens:
+        return 0.0
+    top = sorted(items, key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)[:5]
+    hits = 0
+    for item in top:
+        meta = " ".join(str(item.get(key, "") or "") for key in ("filename", "filepath", "source"))
+        if query_tokens & _match_tokens(meta):
+            hits += 1
+    return hits / len(top)
+
+def _rank_by_best_collection(chunks, query=None):
     """Put chunks from the strongest collection first.
 
     Fan-out searches unrelated folders, so a weak match in another folder can
     slip into the top_k list next to strong matches. Score each collection by
     the mean of its two best cross-encoder scores and promote the winner.
+    A collection whose top chunks name a query word in their filename or path
+    gets a small bonus, because a stray book in a wrong folder can otherwise
+    outscore the folder that is really about the topic.
     Chunks from other collections stay as fallback when the winner has fewer
     than top_k chunks.
     """
@@ -381,7 +418,10 @@ def _rank_by_best_collection(chunks):
     def strength(items):
         scores = sorted((float(i.get("rerank_score", 0) or 0) for i in items), reverse=True)
         top = scores[:2]
-        return sum(top) / len(top)
+        value = sum(top) / len(top)
+        if query and _anchor_ratio(query, items) >= _ANCHOR_MIN_RATIO:
+            value += _ANCHOR_BONUS
+        return value
 
     winner = max(by_collection, key=lambda name: strength(by_collection[name]))
     winners = by_collection.pop(winner)
@@ -446,7 +486,7 @@ def hybrid_search_all_collections(query, top_k=5, alpha=0.5, hyde_embedding=None
             from post_retrieval import rerank_chunks
             reranked = rerank_chunks(query, merged, top_k=None)
             if reranked and any("rerank_score" in c for c in reranked):
-                merged = _rank_by_best_collection(reranked)
+                merged = _rank_by_best_collection(reranked, query=query)
         except Exception as e:
             if debug:
                 print(f"  [HYBRID] Fan-out rerank skipped: {e}")
