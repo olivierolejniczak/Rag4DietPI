@@ -86,6 +86,45 @@ def fix_citation_numbers(answer, chunks):
         out_lines.append(re.sub(r"\[(\d+)\]", _replace, line))
     return "\n".join(out_lines)
 
+def ensure_citations(answer, chunks, min_score=2):
+    """Add [n] markers to sentences that have none and match a chunk.
+
+    Small models sometimes ignore the citation instruction and write no
+    markers at all. For each sentence without a marker, attach the number of
+    the chunk that shares the most words with it, when at least min_score
+    words match. Sentences with an existing marker are left unchanged.
+    """
+    if not answer or not chunks:
+        return answer
+    chunk_tokens = [_cite_tokens(c.get("text", "") if isinstance(c, dict) else str(c))
+                    for c in chunks]
+    out_lines = []
+    for line in answer.splitlines():
+        if not line.strip():
+            out_lines.append(line)
+            continue
+        parts = re.split(r"(?<=[.!?])\s+", line)
+        new_parts = []
+        for part in parts:
+            if re.search(r"\[\d+\]", part) or len(part) < 15:
+                new_parts.append(part)
+                continue
+            toks = _cite_tokens(part)
+            best_idx, best_score = -1, 0
+            for idx, ctoks in enumerate(chunk_tokens):
+                score = len(toks & ctoks)
+                if score > best_score:
+                    best_idx, best_score = idx, score
+            if best_idx >= 0 and best_score >= min_score:
+                m = re.search(r"[.!?]+\s*$", part)
+                if m:
+                    part = part[:m.start()] + f" [{best_idx + 1}]" + m.group(0)
+                else:
+                    part = f"{part} [{best_idx + 1}]"
+            new_parts.append(part)
+        out_lines.append(" ".join(new_parts))
+    return "\n".join(out_lines)
+
 def generate_answer(query, chunks, memory_context="", config=None):
     """Generate answer from retrieved chunks.
     
@@ -208,12 +247,15 @@ Document context:
 Provide a concise answer based on the context. If the context doesn't contain relevant information, say so briefly.{date_instruction}{lang_instruction}"""
 
     if citations_enabled:
-        prompt += "\nCite sources using [1], [2], etc."
+        prompt += ("\nPut the source number in square brackets at the end of each "
+                   "sentence that uses the context, like [1]. Always cite every "
+                   "sentence that uses the context.")
 
     answer = llm_generate(prompt, max_tokens)
 
     if citations_enabled:
         answer = fix_citation_numbers(answer, used_chunks)
+        answer = ensure_citations(answer, used_chunks)
 
     # citations: append the reference list so [1], [2] map to real sources
     if citations_enabled and answer and sources:
