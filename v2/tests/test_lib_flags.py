@@ -36,6 +36,43 @@ class Flags(unittest.TestCase):
         with mock.patch.dict(os.environ, {"RAH_QUANTIZE": "int8"}):
             self.assertIsNotNone(q._int8_quantization_client())
 
+    def test_collection_routing(self):
+        import hybrid_search as h
+        chunks = [
+            {"collection": "maisons", "rerank_score": 0.75, "filepath": "documents/[MAISONS]/book/kubernetes.pdf"},
+            {"collection": "maisons", "rerank_score": 0.70, "filepath": "documents/[MAISONS]/book/other.pdf"},
+            {"collection": "articles_linux", "rerank_score": 0.70, "filepath": "documents/[ARTICLES_LINUX]/apt-get.pdf"},
+            {"collection": "articles_linux", "rerank_score": 0.68, "filepath": "documents/[ARTICLES_LINUX]/apt-cache.pdf"},
+        ]
+        # Without anchor match, the mean of the two best scores picks the winner.
+        self.assertEqual(h._rank_by_best_collection(chunks)[0]["collection"], "maisons")
+        # Filename/path anchor bonus promotes the folder that matches the query.
+        out = h._rank_by_best_collection(chunks, query="apt install")
+        self.assertEqual([c["collection"] for c in out], ["articles_linux", "articles_linux", "maisons", "maisons"])
+        # One collection: order is unchanged.
+        only = [c for c in chunks if c["collection"] == "maisons"]
+        self.assertEqual(h._rank_by_best_collection(only, query="apt"), only)
+
+    def test_fallback_embedding_guard_and_prefix(self):
+        import llm_helper as l
+        class Resp:
+            status_code = 200
+            def __init__(self, vec): self._v = vec
+            def json(self): return {"data": [{"embedding": self._v}]}
+        sent = {}
+        def fake_post(url, json=None, timeout=None):
+            sent.update(json)
+            return Resp([0.1, 0.2])
+        env = {"FEATURE_FASTEMBED_ENABLED": "false", "EMBEDDING_DIMENSION": "1024",
+               "RAH_QUERY_PREFIX": "query: ", "LLM_API_BASE": "http://127.0.0.1:11434/v1"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(l.requests, "post", fake_post):
+            self.assertEqual(l.get_embedding("bonjour"), [])
+            self.assertEqual(sent.get("input"), "query: bonjour")
+            l.get_embedding("query: bonjour")
+            self.assertEqual(sent.get("input"), "query: bonjour")
+        with mock.patch.dict(os.environ, dict(env, EMBEDDING_DIMENSION="2")), mock.patch.object(l.requests, "post", fake_post):
+            self.assertEqual(l.get_embedding("bonjour"), [0.1, 0.2])
+
     def test_scripts_in_sync(self):
         for sh, n in [("setup-rag-ingest.sh", "embedding_helper"), ("setup-rag-ingest.sh", "qdrant_hybrid_helper"), ("setup-rag-query.sh", "hybrid_search")]:
             s = open(os.path.join(ROOT, sh)).read(); m = f'cat > "$PROJECT_DIR/lib/{n}.py" << \'EOFPY\'\n'

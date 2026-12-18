@@ -68,15 +68,12 @@ REPO_Q3="Qwen/Qwen2.5-3B-Instruct-GGUF"
 # consomme son budget de tokens en raisonnement cache et ne repond jamais dans les
 # contraintes JSON schema de folder_decomposition.py - verifie directement).
 REPO_DEEP="MaziyarPanahi/Qwen3-4B-Instruct-2507-GGUF"
-REPO_EMB="CompendiumLabs/bge-base-en-v1.5-gguf"
 
 FILE_Q15="qwen2.5-1.5b-instruct-q4_k_m.gguf"
 FILE_Q3="qwen2.5-3b-instruct-q4_k_m.gguf"
 FILE_DEEP="Qwen3-4B-Instruct-2507.Q4_K_M.gguf"
-# bge-base-en-v1.5 en f16 : meme famille/dimension (768) que FastEmbed -> pas de
-# reindexation. FastEmbed reste la source primaire ; llama-swap ne sert les
-# embeddings qu'en repli (voir lib/llm_helper.py).
-FILE_EMB="bge-base-en-v1.5-f16.gguf"
+# REPO_EMB, FILE_EMB et EMB_POOLING sont choisis plus bas d'apres FASTEMBED_MODEL
+# dans config.env, pour que le repli rag-embed reste dans l'espace de l'index.
 
 echo "============================================"
 echo " Rag4DietPI - Backend LLM : Ollama -> llama-swap"
@@ -95,6 +92,20 @@ if [ ! -f "$CONFIG_ENV" ]; then
     log_err "config.env introuvable dans $PROJECT_DIR — lancez d'abord setup-rag-core.sh."
     exit 1
 fi
+
+# Modele d'embedding de repli (rag-embed) : meme modele et meme pooling que
+# FASTEMBED_MODEL, sinon le vecteur n'est pas dans l'espace de l'index.
+FASTEMBED_MODEL_CFG="$(grep -E '^FASTEMBED_MODEL=' "$CONFIG_ENV" | tail -1 | cut -d= -f2- | tr -d '"' || true)"
+case "$FASTEMBED_MODEL_CFG" in
+    *multilingual-e5-large*)
+        REPO_EMB="phate334/multilingual-e5-large-gguf"
+        FILE_EMB="multilingual-e5-large-f16.gguf"
+        EMB_POOLING="mean" ;;
+    *)
+        REPO_EMB="CompendiumLabs/bge-base-en-v1.5-gguf"
+        FILE_EMB="bge-base-en-v1.5-f16.gguf"
+        EMB_POOLING="cls" ;;
+esac
 
 # Detection d'architecture -> nom GOARCH utilise par les releases
 ARCH_RAW="$(uname -m)"
@@ -279,7 +290,7 @@ fi
 _sz() { echo "$1" | grep -ioE '[0-9.]+b' | head -1; }
 log_info "Tiers retenus : quick=$(_sz "$M_QUICK")(@${CTX_QUICK}) default=$(_sz "$M_DEFAULT")(@${CTX_DEFAULT}) deep=$(_sz "$M_DEEP")(@${CTX_DEEP})."
 
-# Modele d'embedding (repli ; FastEmbed reste primaire).
+# Modele d'embedding (repli ; FastEmbed reste primaire) : choisi selon FASTEMBED_MODEL.
 hf_download "$REPO_EMB" "$FILE_EMB" "$MODELS_DIR/$FILE_EMB"
 
 # ============================================================================
@@ -306,7 +317,7 @@ models:
     cmd: /usr/local/bin/llama-server -m ${MODELS_DIR}/${M_DEEP} -c ${CTX_DEEP} --host 127.0.0.1 --port \${PORT} -t ${NPROC}
     ttl: 300
   "rag-embed":
-    cmd: /usr/local/bin/llama-server -m ${MODELS_DIR}/${FILE_EMB} --embeddings --pooling cls -c 512 --host 127.0.0.1 --port \${PORT} -t ${NPROC}
+    cmd: /usr/local/bin/llama-server -m ${MODELS_DIR}/${FILE_EMB} --embeddings --pooling ${EMB_POOLING} -c 512 --host 127.0.0.1 --port \${PORT} -t ${NPROC}
     ttl: 600
 
 # rag-embed est un repli dormant (FastEmbed tourne en local et reste primaire ;

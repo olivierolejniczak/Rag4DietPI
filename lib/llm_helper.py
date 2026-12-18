@@ -4,7 +4,9 @@ Le backend est llama-swap, qui expose une API OpenAI-compatible sur l'ancien
 port d'Ollama (compatibilite conservee). Le modele est choisi selon le tier
 actif (quick/default/deep) via config.env : LLM_MODEL_QUICK / _DEFAULT / _DEEP.
 Les embeddings passent en priorite par FastEmbed ; llama-swap (/v1/embeddings)
-n'est qu'un repli et doit rester dans le meme espace vectoriel (bge-base, 768-d).
+n'est qu'un repli et doit rester dans le meme espace vectoriel que l'index
+(rag-embed sert le meme modele que FASTEMBED_MODEL, ex. multilingual-e5-large
+1024-d, avec le prefixe de requete RAH_QUERY_PREFIX).
 """
 import os
 import sys
@@ -192,17 +194,21 @@ def get_embedding(text, timeout=60, is_query=True):
         except ImportError:
             pass
 
-    # Repli llama-swap (/v1/embeddings). rag-embed = bge-base 768-d : il ne
-    # correspond qu'a un index construit avec ce modele. Rejeter un vecteur de
-    # mauvaise dimension evite une recherche corrompue si l'index utilise un
-    # autre modele (ex. multilingual-e5-large 1024-d).
+    # Repli llama-swap (/v1/embeddings). rag-embed doit servir le meme modele
+    # que FASTEMBED_MODEL pour rester dans l'espace vectoriel de l'index.
+    # Rejeter un vecteur de mauvaise dimension evite une recherche corrompue
+    # si l'index utilise un autre modele.
     _debug_info["embedding_model"] = config["embed_model"]
     req_timeout = None if timeout == 0 else timeout
     url = config["api_base"].rstrip("/") + "/embeddings"
+    _text = text[:2000]
+    _q = os.environ.get("RAH_QUERY_PREFIX", "")
+    if _q and not _text.startswith(_q):
+        _text = _q + _text
     try:
         resp = requests.post(
             url,
-            json={"model": config["embed_model"], "input": text[:2000]},
+            json={"model": config["embed_model"], "input": _text},
             timeout=req_timeout
         )
         _debug_info["embedding_total_time"] += time.time() - start

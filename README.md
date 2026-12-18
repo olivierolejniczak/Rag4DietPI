@@ -661,10 +661,13 @@ tiers map to three models, loaded only when used and unloaded after a TTL:
 Which models are downloaded depends on the available RAM budget (total RAM minus
 a reserve): the 1.5b is always fetched; the 3b and 4b are added only if they fit.
 Embeddings use FastEmbed with the model set in `FASTEMBED_MODEL` (see System
-Requirements above for the RAM profile choices). llama-swap also serves
-`bge-base-en-v1.5` as `rag-embed`, a dormant fallback that only matches an index
-built with that 768-d model. The query code rejects a fallback vector whose
-dimension differs from `EMBEDDING_DIMENSION`, so a mismatch cannot corrupt search.
+Requirements above for the RAM profile choices). llama-swap serves the same
+model as `rag-embed`, a dormant fallback for when FastEmbed is unavailable:
+`intfloat/multilingual-e5-large` (1024-d, mean pooling) when `FASTEMBED_MODEL`
+is that model, otherwise `bge-base-en-v1.5` (768-d, CLS pooling). `rag-embed`
+also uses `RAH_QUERY_PREFIX`, so its query vector stays in the index space.
+The query code rejects a fallback vector whose dimension differs from
+`EMBEDDING_DIMENSION`, so a mismatch cannot corrupt search.
 
 **Low memory footprint by design.** Because llama-swap loads a model only on the
 first request that needs it and unloads it after an idle TTL, at most one LLM is
@@ -740,6 +743,16 @@ RERANK_ENABLED=false
 ADAPTIVE_GATE_RERANK_ENABLED=true
 CRAG_ENABLED=false
 REFLECTION_ENABLED=true
+
+# Reranker (cross-encoder used by the adaptive gate)
+RERANK_MODEL=rank-T5-flan
+RERANK_CACHE_DIR=./cache/flashrank   # persistent cache (not /tmp)
+
+# Table-structure parsing for PDFs (opt-in, can be slow)
+TABLE_STRUCTURE_ENABLED=false
+TABLE_STRUCTURE_MAX_FILE_MB=20
+TABLE_STRUCTURE_GUARD_MULTIPLIER=8
+TABLE_STRUCTURE_GUARD_MAX_IMAGES=50
 
 # Cache
 QUERY_CACHE_ENABLED=true

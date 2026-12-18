@@ -39,14 +39,18 @@ def _get_dense_embedding(text):
     except ImportError:
         pass
     
-    # Fallback to Ollama
+    # Fallback to llama-swap (/v1/embeddings), same vector space as FASTEMBED_MODEL.
     try:
         _api = os.environ.get("LLM_API_BASE", "http://127.0.0.1:11434/v1").rstrip("/")
+        _text = text[:2000]
+        _q = os.environ.get("RAH_QUERY_PREFIX", "")
+        if _q and not _text.startswith(_q):
+            _text = _q + _text
         resp = requests.post(
             f"{_api}/embeddings",
             json={
                 "model": os.environ.get("LLM_EMBED_MODEL", "rag-embed"),
-                "input": text[:2000]
+                "input": _text
             },
             timeout=int(os.environ.get("EMBEDDING_TIMEOUT", "60"))
         )
