@@ -284,7 +284,7 @@ and no human in the loop:
    FlashRank cross-encoder relevance score (0..1: a relevant top chunk is about
    0.7–0.9, off-topic about 0.0), adjusted by how many of the question's own
    identifying words appear in the top evidence. If that score clears the bar
-   (`ESCALATE_CONFIDENCE_MIN`, default **0.35**), the evidence is judged
+   (`ESCALATE_CONFIDENCE_MIN`, default **0.30**), the evidence is judged
    sufficient and the cascade stops climbing. If it's below the bar, the system
    escalates to the next, more expensive retrieval level
    (**RAG → +multi-pass query rewriting → +web search → full**), keeping the best

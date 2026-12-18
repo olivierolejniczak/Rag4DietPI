@@ -107,7 +107,7 @@ def get_config():
         # the next tier while it stays below escalate_threshold; abstain only if
         # the best tier stays below abstention_floor (answer whenever there is a
         # minimally relevant chunk). max_tier caps the ladder (0..3).
-        "escalate_threshold": _float_env("ESCALATE_CONFIDENCE_MIN", 0.35),
+        "escalate_threshold": _float_env("ESCALATE_CONFIDENCE_MIN", 0.30),
         "abstention_floor": _float_env("ABSTENTION_MIN", 0.05),
         "max_tier": _int_env("MAX_TIER", 3),
 
@@ -553,9 +553,17 @@ def main(query):
                         seen_ids.add(c.get("id") if isinstance(c, dict) else None)
 
             mp_conf = _gate_score(query, mp_chunks, config) if mp_chunks else -1
-            if mp_conf >= retrieval_confidence:
+            # Keep the earlier tier on a tie: only a strict gain replaces it.
+            mp_improved = mp_conf > retrieval_confidence
+            if mp_improved:
                 chunks, retrieval_confidence, tier_used = mp_chunks, mp_conf, "rag+multipass"
             print(f"[ADAPTIVE] Tier 1 (multi-pass): score {retrieval_confidence:.2f}")
+            # Stop escalating when this tier gave no gain and the top chunks
+            # already hold every query entity: web and full will not add much.
+            if (not mp_improved
+                    and compute_entity_coverage(query, chunks) >= 1.0):
+                print("[ADAPTIVE] No gain and all query entities found; stop escalation")
+                max_tier = min(max_tier, 1)
 
         # Tier 2: web fallback (keep-best: web noise must never degrade the answer)
         if retrieval_confidence < esc and max_tier >= 2 and config["web_search_enabled"]:
@@ -564,7 +572,7 @@ def main(query):
             if web_results:
                 cand = _add_web_chunks(chunks, web_results)
                 cand_conf = _gate_score(query, cand, config)
-                if cand_conf >= retrieval_confidence:
+                if cand_conf > retrieval_confidence:
                     chunks, retrieval_confidence, tier_used = cand, cand_conf, tier_used + "+web"
             print(f"[ADAPTIVE] Tier 2 (web): score {retrieval_confidence:.2f}")
 

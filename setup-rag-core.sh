@@ -790,7 +790,7 @@ CRAG_THRESHOLD=0.4
 ADAPTIVE_ENABLED=true
 ADAPTIVE_GATE_RERANK_ENABLED=true
 # Escalate to the next tier while the gate score is below this.
-ESCALATE_CONFIDENCE_MIN=0.35
+ESCALATE_CONFIDENCE_MIN=0.30
 # Abstain only if the best tier stays below this (answer whenever a minimally
 # relevant chunk exists).
 ABSTENTION_MIN=0.05
