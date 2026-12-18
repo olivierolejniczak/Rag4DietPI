@@ -1841,7 +1841,10 @@ def _anchor_ratio(query, items):
     hits = 0
     for item in top:
         meta = " ".join(str(item.get(key, "") or "") for key in ("filename", "filepath", "source"))
-        if query_tokens & _match_tokens(meta):
+        meta_tokens = _match_tokens(meta)
+        # A query word also matches inside a joined path token, e.g. "Kevin"
+        # inside "contrat-KevinBOUTAMINE".
+        if any(q in tok for q in query_tokens for tok in meta_tokens):
             hits += 1
     return hits / len(top)
 
