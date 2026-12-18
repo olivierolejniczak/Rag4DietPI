@@ -10,6 +10,9 @@ import re
 import hashlib
 
 _reranker = None
+# Per-process score cache: the same query is reranked on the fan-out candidates
+# and then again by the gate, so reuse scores for identical (model, query, text).
+_score_cache = {}
 
 def get_reranker():
     """Lazy-load FlashRank reranker"""
@@ -43,36 +46,44 @@ def rerank_chunks(query, chunks, top_k=None):
     try:
         from flashrank import RerankRequest
         
+        model = os.environ.get("RERANK_MODEL", "rank-T5-flan")
+        texts = []
         passages = []
         for i, chunk in enumerate(chunks):
             text = chunk.get("text", "") if isinstance(chunk, dict) else str(chunk)
-            passages.append({"id": i, "text": text[:1000]})
+            text = text[:1000]
+            texts.append(text)
+            if (model, query, text) not in _score_cache:
+                passages.append({"id": i, "text": text})
         
-        request = RerankRequest(query=query, passages=passages)
-        results = reranker.rerank(request)
+        if passages:
+            request = RerankRequest(query=query, passages=passages)
+            results = reranker.rerank(request)
+            for result in results:
+                # ragas FIX: Handle both RerankResult objects and dicts
+                if hasattr(result, 'id'):
+                    idx = result.id
+                elif isinstance(result, dict):
+                    idx = result.get("id", 0)
+                else:
+                    idx = 0
+                if isinstance(idx, int) and 0 <= idx < len(chunks):
+                    if hasattr(result, 'score'):
+                        score = float(result.score)
+                    elif isinstance(result, dict):
+                        score = float(result.get("score", 0))
+                    else:
+                        score = 0.0
+                    _score_cache[(model, query, texts[idx])] = score
+            if len(_score_cache) > 4000:
+                _score_cache.clear()
         
         reranked = []
-        for result in results:
-            # ragas FIX: Handle both RerankResult objects and dicts
-            if hasattr(result, 'id'):
-                idx = result.id
-            elif isinstance(result, dict):
-                idx = result.get("id", 0)
-            else:
-                idx = 0
-            
-            if idx < len(chunks):
-                chunk = chunks[idx].copy() if isinstance(chunks[idx], dict) else {"text": chunks[idx]}
-                
-                # ragas FIX: Extract score from RerankResult object or dict
-                if hasattr(result, 'score'):
-                    chunk["rerank_score"] = float(result.score)
-                elif isinstance(result, dict):
-                    chunk["rerank_score"] = float(result.get("score", 0))
-                else:
-                    chunk["rerank_score"] = 0.0
-                
-                reranked.append(chunk)
+        for i, chunk in enumerate(chunks):
+            chunk = chunk.copy() if isinstance(chunk, dict) else {"text": chunk}
+            chunk["rerank_score"] = float(_score_cache.get((model, query, texts[i]), 0.0))
+            reranked.append(chunk)
+        reranked.sort(key=lambda c: c["rerank_score"], reverse=True)
         
         if top_k:
             reranked = reranked[:top_k]

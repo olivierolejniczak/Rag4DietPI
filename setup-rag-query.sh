@@ -1542,7 +1542,13 @@ def _weighted_rrf(client, models, collection_name, config, dense_vector, sparse_
     best = sorted(score.items(), key=lambda t: -t[1])[:top_k]
     return SimpleNamespace(points=[SimpleNamespace(id=i, score=sc, payload=pts[i].payload) for i, sc in best])
 
-def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
+def _int_env(key, default):
+    try:
+        return int(os.environ.get(key, ""))
+    except (TypeError, ValueError):
+        return int(default)
+
+def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None, dense_vector=None, sparse_vector=None):
     """Native Qdrant hybrid search using QdrantClient with prefetch + RRF"""
     config = _get_hybrid_config()
     collection_name = collection or config["collection"]
@@ -1551,18 +1557,20 @@ def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
     try:
         from qdrant_client import QdrantClient, models
         
-        # Get embeddings
-        if hyde_embedding is not None:
-            dense_vector = hyde_embedding
-        else:
-            dense_vector = _get_dense_embedding(query)
+        # Get embeddings (precomputed vectors are reused across fan-out calls)
+        if dense_vector is None:
+            if hyde_embedding is not None:
+                dense_vector = hyde_embedding
+            else:
+                dense_vector = _get_dense_embedding(query)
         
         if not dense_vector:
             if debug:
                 print("  [HYBRID] No dense embedding generated")
             return []
         
-        sparse_vector = _get_sparse_embedding(query)
+        if sparse_vector is None:
+            sparse_vector = _get_sparse_embedding(query)
         
         # Reuse the pooled gRPC client instead of opening a new channel on every
         # query -- multipass fires several searches per request.
@@ -1660,24 +1668,26 @@ def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
             print(f"  [HYBRID] Client error: {e}")
         return None
 
-def _hybrid_search_http(query, top_k=5, hyde_embedding=None, collection=None):
+def _hybrid_search_http(query, top_k=5, hyde_embedding=None, collection=None, dense_vector=None, sparse_vector=None):
     """Native Qdrant hybrid search using HTTP API with prefetch + RRF"""
     config = _get_hybrid_config()
     collection_name = collection or config["collection"]
     debug = os.environ.get("DEBUG", "false").lower() == "true"
     
-    # Get embeddings
-    if hyde_embedding is not None:
-        dense_vector = hyde_embedding
-    else:
-        dense_vector = _get_dense_embedding(query)
+    # Get embeddings (precomputed vectors are reused across fan-out calls)
+    if dense_vector is None:
+        if hyde_embedding is not None:
+            dense_vector = hyde_embedding
+        else:
+            dense_vector = _get_dense_embedding(query)
     
     if not dense_vector:
         if debug:
             print("  [HYBRID] No dense embedding generated")
         return []
     
-    sparse_vector = _get_sparse_embedding(query)
+    if sparse_vector is None:
+        sparse_vector = _get_sparse_embedding(query)
     
     # Build prefetch queries
     prefetch = [
@@ -1764,7 +1774,7 @@ def _hybrid_search_http(query, top_k=5, hyde_embedding=None, collection=None):
             print(f"  [HYBRID] HTTP error: {e}")
         return None
 
-def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=None):
+def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=None, dense_vector=None, sparse_vector=None):
     """Hybrid search with native Qdrant RRF or legacy fallback
 
     Args:
@@ -1773,6 +1783,8 @@ def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=Non
         alpha: Legacy RRF alpha (ignored in native mode)
         hyde_embedding: Optional HyDE embedding
         collection: Optional collection name override (defaults to COLLECTION_NAME)
+        dense_vector: Optional precomputed dense query vector
+        sparse_vector: Optional precomputed sparse query vector
 
     Returns:
         list: Search results with rrf_score, text, metadata
@@ -1784,12 +1796,12 @@ def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=Non
     if config["sparse_enabled"] and config["hybrid_mode"] == "native":
         # Try client first
         if _is_client_available():
-            results = _hybrid_search_client(query, top_k, hyde_embedding, collection)
+            results = _hybrid_search_client(query, top_k, hyde_embedding, collection, dense_vector, sparse_vector)
             if results is not None:
                 return results
 
         # Fallback to HTTP
-        results = _hybrid_search_http(query, top_k, hyde_embedding, collection)
+        results = _hybrid_search_http(query, top_k, hyde_embedding, collection, dense_vector, sparse_vector)
         if results is not None:
             return results
 
@@ -1896,11 +1908,19 @@ def hybrid_search_all_collections(query, top_k=5, alpha=0.5, hyde_embedding=None
 
     # Fetch a wider pool per collection so the cross-encoder can promote a
     # chunk that has a low RRF rank inside its own collection.
-    pool_k = max(top_k * 3, 10)
+    pool_k = _int_env("FANOUT_POOL_PER_COLLECTION", max(top_k * 2, 8))
+
+    # Embed the query once, then reuse the same vectors for every collection.
+    pre_dense = pre_sparse = None
+    if config["sparse_enabled"] and config["hybrid_mode"] == "native":
+        pre_dense = hyde_embedding if hyde_embedding is not None else _get_dense_embedding(query)
+        pre_sparse = _get_sparse_embedding(query)
+
     merged = []
     for name in collections:
         try:
-            results = hybrid_search(query, pool_k, alpha, hyde_embedding, collection=name)
+            results = hybrid_search(query, pool_k, alpha, hyde_embedding, collection=name,
+                                    dense_vector=pre_dense, sparse_vector=pre_sparse)
         except Exception as e:
             if debug:
                 print(f"  [HYBRID] Skipping collection {name}: {e}")
@@ -1911,6 +1931,11 @@ def hybrid_search_all_collections(query, top_k=5, alpha=0.5, hyde_embedding=None
 
     merged.sort(key=lambda r: r.get("rrf_score", 0), reverse=True)
     merged_count = len(merged)
+
+    # Cap the candidate count sent to the slow cross-encoder.
+    max_candidates = _int_env("FANOUT_RERANK_MAX_CANDIDATES", max(pool_k * 2, 12))
+    if merged_count > max_candidates:
+        merged = merged[:max_candidates]
 
     # Fan-out RRF scores come from separate collections, so a sparse-only hit
     # in one collection can tie with a relevant hit in another. Re-score the
@@ -1963,6 +1988,9 @@ import re
 import hashlib
 
 _reranker = None
+# Per-process score cache: the same query is reranked on the fan-out candidates
+# and then again by the gate, so reuse scores for identical (model, query, text).
+_score_cache = {}
 
 def get_reranker():
     """Lazy-load FlashRank reranker"""
@@ -1996,36 +2024,44 @@ def rerank_chunks(query, chunks, top_k=None):
     try:
         from flashrank import RerankRequest
         
+        model = os.environ.get("RERANK_MODEL", "rank-T5-flan")
+        texts = []
         passages = []
         for i, chunk in enumerate(chunks):
             text = chunk.get("text", "") if isinstance(chunk, dict) else str(chunk)
-            passages.append({"id": i, "text": text[:1000]})
+            text = text[:1000]
+            texts.append(text)
+            if (model, query, text) not in _score_cache:
+                passages.append({"id": i, "text": text})
         
-        request = RerankRequest(query=query, passages=passages)
-        results = reranker.rerank(request)
+        if passages:
+            request = RerankRequest(query=query, passages=passages)
+            results = reranker.rerank(request)
+            for result in results:
+                # ragas FIX: Handle both RerankResult objects and dicts
+                if hasattr(result, 'id'):
+                    idx = result.id
+                elif isinstance(result, dict):
+                    idx = result.get("id", 0)
+                else:
+                    idx = 0
+                if isinstance(idx, int) and 0 <= idx < len(chunks):
+                    if hasattr(result, 'score'):
+                        score = float(result.score)
+                    elif isinstance(result, dict):
+                        score = float(result.get("score", 0))
+                    else:
+                        score = 0.0
+                    _score_cache[(model, query, texts[idx])] = score
+            if len(_score_cache) > 4000:
+                _score_cache.clear()
         
         reranked = []
-        for result in results:
-            # ragas FIX: Handle both RerankResult objects and dicts
-            if hasattr(result, 'id'):
-                idx = result.id
-            elif isinstance(result, dict):
-                idx = result.get("id", 0)
-            else:
-                idx = 0
-            
-            if idx < len(chunks):
-                chunk = chunks[idx].copy() if isinstance(chunks[idx], dict) else {"text": chunks[idx]}
-                
-                # ragas FIX: Extract score from RerankResult object or dict
-                if hasattr(result, 'score'):
-                    chunk["rerank_score"] = float(result.score)
-                elif isinstance(result, dict):
-                    chunk["rerank_score"] = float(result.get("score", 0))
-                else:
-                    chunk["rerank_score"] = 0.0
-                
-                reranked.append(chunk)
+        for i, chunk in enumerate(chunks):
+            chunk = chunk.copy() if isinstance(chunk, dict) else {"text": chunk}
+            chunk["rerank_score"] = float(_score_cache.get((model, query, texts[i]), 0.0))
+            reranked.append(chunk)
+        reranked.sort(key=lambda c: c["rerank_score"], reverse=True)
         
         if top_k:
             reranked = reranked[:top_k]
@@ -2297,6 +2333,60 @@ def sanitize_context_text(text):
             if not any(re.search(p, s, re.I) for p in _INJECTION_PATTERNS)]
     return " ".join(kept)
 
+_CITE_STOPWORDS = set("""
+le la les un une des du de au aux et ou mais donc or ni car que qui quoi quel
+quelle quels quelles est sont etre sur sous dans avec sans pour par vers chez
+entre plus moins tres comment pourquoi quand combien fait faire faut peut
+ce cet cette ces son sa ses leur leurs nous vous ils elles je tu il elle on
+the what how who where when which does do is are of to in on for and the a an
+this that these those it its as at by with from was were be been being
+""".split())
+
+def _cite_tokens(text):
+    """Lowercase, unaccented tokens used to match a cited sentence to a chunk."""
+    import unicodedata
+    text = unicodedata.normalize("NFKD", text or "")
+    text = text.encode("ascii", "ignore").decode().lower()
+    return {
+        t for t in re.findall(r"[a-z0-9]+", text)
+        if len(t) >= 3 and t not in _CITE_STOPWORDS
+    }
+
+def fix_citation_numbers(answer, chunks):
+    """Remap [n] markers to the chunk that best matches the cited sentence.
+
+    Small local models sometimes cite the wrong number. For each sentence with
+    a marker, compare the sentence words with every chunk and remap the marker
+    when another chunk shares clearly more words than the cited chunk. Drop
+    markers that point outside the source list.
+    """
+    if not answer or not chunks:
+        return answer
+    chunk_tokens = [_cite_tokens(c.get("text", "") if isinstance(c, dict) else str(c))
+                    for c in chunks]
+    total = len(chunks)
+    out_lines = []
+    for line in answer.splitlines():
+        def _replace(match):
+            num = int(match.group(1))
+            if num < 1 or num > total:
+                return ""
+            if not chunk_tokens:
+                return match.group(0)
+            sentence_tokens = _cite_tokens(match.string)
+            cited_score = len(sentence_tokens & chunk_tokens[num - 1])
+            best_idx = num - 1
+            best_score = cited_score
+            for idx, toks in enumerate(chunk_tokens):
+                score = len(sentence_tokens & toks)
+                if score > best_score:
+                    best_score, best_idx = score, idx
+            if (best_score >= cited_score + 1) and best_score >= 2:
+                return f"[{best_idx + 1}]"
+            return f"[{num}]"
+        out_lines.append(re.sub(r"\[(\d+)\]", _replace, line))
+    return "\n".join(out_lines)
+
 def generate_answer(query, chunks, memory_context="", config=None):
     """Generate answer from retrieved chunks.
     
@@ -2324,6 +2414,7 @@ def generate_answer(query, chunks, memory_context="", config=None):
     # Build context from chunks
     context_parts = []
     sources = []  # citations: (number, human-readable label) for the footer
+    used_chunks = []  # chunks included in the prompt, in [n] order
     total_chars = 0
 
     # Multiple top-level document folders can be merged into one answer (the
@@ -2377,6 +2468,7 @@ def generate_answer(query, chunks, memory_context="", config=None):
                 if details:
                     label = f"{label} [{', '.join(details)}]"
             sources.append((i + 1, label))
+            used_chunks.append(chunk)
         else:
             context_parts.append(text)
 
@@ -2420,6 +2512,9 @@ Provide a concise answer based on the context. If the context doesn't contain re
         prompt += "\nCite sources using [1], [2], etc."
 
     answer = llm_generate(prompt, max_tokens)
+
+    if citations_enabled:
+        answer = fix_citation_numbers(answer, used_chunks)
 
     # citations: append the reference list so [1], [2] map to real sources
     if citations_enabled and answer and sources:

@@ -116,7 +116,13 @@ def _weighted_rrf(client, models, collection_name, config, dense_vector, sparse_
     best = sorted(score.items(), key=lambda t: -t[1])[:top_k]
     return SimpleNamespace(points=[SimpleNamespace(id=i, score=sc, payload=pts[i].payload) for i, sc in best])
 
-def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
+def _int_env(key, default):
+    try:
+        return int(os.environ.get(key, ""))
+    except (TypeError, ValueError):
+        return int(default)
+
+def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None, dense_vector=None, sparse_vector=None):
     """Native Qdrant hybrid search using QdrantClient with prefetch + RRF"""
     config = _get_hybrid_config()
     collection_name = collection or config["collection"]
@@ -125,18 +131,20 @@ def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
     try:
         from qdrant_client import QdrantClient, models
         
-        # Get embeddings
-        if hyde_embedding is not None:
-            dense_vector = hyde_embedding
-        else:
-            dense_vector = _get_dense_embedding(query)
+        # Get embeddings (precomputed vectors are reused across fan-out calls)
+        if dense_vector is None:
+            if hyde_embedding is not None:
+                dense_vector = hyde_embedding
+            else:
+                dense_vector = _get_dense_embedding(query)
         
         if not dense_vector:
             if debug:
                 print("  [HYBRID] No dense embedding generated")
             return []
         
-        sparse_vector = _get_sparse_embedding(query)
+        if sparse_vector is None:
+            sparse_vector = _get_sparse_embedding(query)
         
         # Reuse the pooled gRPC client instead of opening a new channel on every
         # query -- multipass fires several searches per request.
@@ -234,24 +242,26 @@ def _hybrid_search_client(query, top_k=5, hyde_embedding=None, collection=None):
             print(f"  [HYBRID] Client error: {e}")
         return None
 
-def _hybrid_search_http(query, top_k=5, hyde_embedding=None, collection=None):
+def _hybrid_search_http(query, top_k=5, hyde_embedding=None, collection=None, dense_vector=None, sparse_vector=None):
     """Native Qdrant hybrid search using HTTP API with prefetch + RRF"""
     config = _get_hybrid_config()
     collection_name = collection or config["collection"]
     debug = os.environ.get("DEBUG", "false").lower() == "true"
     
-    # Get embeddings
-    if hyde_embedding is not None:
-        dense_vector = hyde_embedding
-    else:
-        dense_vector = _get_dense_embedding(query)
+    # Get embeddings (precomputed vectors are reused across fan-out calls)
+    if dense_vector is None:
+        if hyde_embedding is not None:
+            dense_vector = hyde_embedding
+        else:
+            dense_vector = _get_dense_embedding(query)
     
     if not dense_vector:
         if debug:
             print("  [HYBRID] No dense embedding generated")
         return []
     
-    sparse_vector = _get_sparse_embedding(query)
+    if sparse_vector is None:
+        sparse_vector = _get_sparse_embedding(query)
     
     # Build prefetch queries
     prefetch = [
@@ -338,7 +348,7 @@ def _hybrid_search_http(query, top_k=5, hyde_embedding=None, collection=None):
             print(f"  [HYBRID] HTTP error: {e}")
         return None
 
-def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=None):
+def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=None, dense_vector=None, sparse_vector=None):
     """Hybrid search with native Qdrant RRF or legacy fallback
 
     Args:
@@ -347,6 +357,8 @@ def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=Non
         alpha: Legacy RRF alpha (ignored in native mode)
         hyde_embedding: Optional HyDE embedding
         collection: Optional collection name override (defaults to COLLECTION_NAME)
+        dense_vector: Optional precomputed dense query vector
+        sparse_vector: Optional precomputed sparse query vector
 
     Returns:
         list: Search results with rrf_score, text, metadata
@@ -358,12 +370,12 @@ def hybrid_search(query, top_k=5, alpha=0.5, hyde_embedding=None, collection=Non
     if config["sparse_enabled"] and config["hybrid_mode"] == "native":
         # Try client first
         if _is_client_available():
-            results = _hybrid_search_client(query, top_k, hyde_embedding, collection)
+            results = _hybrid_search_client(query, top_k, hyde_embedding, collection, dense_vector, sparse_vector)
             if results is not None:
                 return results
 
         # Fallback to HTTP
-        results = _hybrid_search_http(query, top_k, hyde_embedding, collection)
+        results = _hybrid_search_http(query, top_k, hyde_embedding, collection, dense_vector, sparse_vector)
         if results is not None:
             return results
 
@@ -470,11 +482,19 @@ def hybrid_search_all_collections(query, top_k=5, alpha=0.5, hyde_embedding=None
 
     # Fetch a wider pool per collection so the cross-encoder can promote a
     # chunk that has a low RRF rank inside its own collection.
-    pool_k = max(top_k * 3, 10)
+    pool_k = _int_env("FANOUT_POOL_PER_COLLECTION", max(top_k * 2, 8))
+
+    # Embed the query once, then reuse the same vectors for every collection.
+    pre_dense = pre_sparse = None
+    if config["sparse_enabled"] and config["hybrid_mode"] == "native":
+        pre_dense = hyde_embedding if hyde_embedding is not None else _get_dense_embedding(query)
+        pre_sparse = _get_sparse_embedding(query)
+
     merged = []
     for name in collections:
         try:
-            results = hybrid_search(query, pool_k, alpha, hyde_embedding, collection=name)
+            results = hybrid_search(query, pool_k, alpha, hyde_embedding, collection=name,
+                                    dense_vector=pre_dense, sparse_vector=pre_sparse)
         except Exception as e:
             if debug:
                 print(f"  [HYBRID] Skipping collection {name}: {e}")
@@ -485,6 +505,11 @@ def hybrid_search_all_collections(query, top_k=5, alpha=0.5, hyde_embedding=None
 
     merged.sort(key=lambda r: r.get("rrf_score", 0), reverse=True)
     merged_count = len(merged)
+
+    # Cap the candidate count sent to the slow cross-encoder.
+    max_candidates = _int_env("FANOUT_RERANK_MAX_CANDIDATES", max(pool_k * 2, 12))
+    if merged_count > max_candidates:
+        merged = merged[:max_candidates]
 
     # Fan-out RRF scores come from separate collections, so a sparse-only hit
     # in one collection can tie with a relevant hit in another. Re-score the

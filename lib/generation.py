@@ -32,6 +32,60 @@ def sanitize_context_text(text):
             if not any(re.search(p, s, re.I) for p in _INJECTION_PATTERNS)]
     return " ".join(kept)
 
+_CITE_STOPWORDS = set("""
+le la les un une des du de au aux et ou mais donc or ni car que qui quoi quel
+quelle quels quelles est sont etre sur sous dans avec sans pour par vers chez
+entre plus moins tres comment pourquoi quand combien fait faire faut peut
+ce cet cette ces son sa ses leur leurs nous vous ils elles je tu il elle on
+the what how who where when which does do is are of to in on for and the a an
+this that these those it its as at by with from was were be been being
+""".split())
+
+def _cite_tokens(text):
+    """Lowercase, unaccented tokens used to match a cited sentence to a chunk."""
+    import unicodedata
+    text = unicodedata.normalize("NFKD", text or "")
+    text = text.encode("ascii", "ignore").decode().lower()
+    return {
+        t for t in re.findall(r"[a-z0-9]+", text)
+        if len(t) >= 3 and t not in _CITE_STOPWORDS
+    }
+
+def fix_citation_numbers(answer, chunks):
+    """Remap [n] markers to the chunk that best matches the cited sentence.
+
+    Small local models sometimes cite the wrong number. For each sentence with
+    a marker, compare the sentence words with every chunk and remap the marker
+    when another chunk shares clearly more words than the cited chunk. Drop
+    markers that point outside the source list.
+    """
+    if not answer or not chunks:
+        return answer
+    chunk_tokens = [_cite_tokens(c.get("text", "") if isinstance(c, dict) else str(c))
+                    for c in chunks]
+    total = len(chunks)
+    out_lines = []
+    for line in answer.splitlines():
+        def _replace(match):
+            num = int(match.group(1))
+            if num < 1 or num > total:
+                return ""
+            if not chunk_tokens:
+                return match.group(0)
+            sentence_tokens = _cite_tokens(match.string)
+            cited_score = len(sentence_tokens & chunk_tokens[num - 1])
+            best_idx = num - 1
+            best_score = cited_score
+            for idx, toks in enumerate(chunk_tokens):
+                score = len(sentence_tokens & toks)
+                if score > best_score:
+                    best_score, best_idx = score, idx
+            if (best_score >= cited_score + 1) and best_score >= 2:
+                return f"[{best_idx + 1}]"
+            return f"[{num}]"
+        out_lines.append(re.sub(r"\[(\d+)\]", _replace, line))
+    return "\n".join(out_lines)
+
 def generate_answer(query, chunks, memory_context="", config=None):
     """Generate answer from retrieved chunks.
     
@@ -59,6 +113,7 @@ def generate_answer(query, chunks, memory_context="", config=None):
     # Build context from chunks
     context_parts = []
     sources = []  # citations: (number, human-readable label) for the footer
+    used_chunks = []  # chunks included in the prompt, in [n] order
     total_chars = 0
 
     # Multiple top-level document folders can be merged into one answer (the
@@ -112,6 +167,7 @@ def generate_answer(query, chunks, memory_context="", config=None):
                 if details:
                     label = f"{label} [{', '.join(details)}]"
             sources.append((i + 1, label))
+            used_chunks.append(chunk)
         else:
             context_parts.append(text)
 
@@ -155,6 +211,9 @@ Provide a concise answer based on the context. If the context doesn't contain re
         prompt += "\nCite sources using [1], [2], etc."
 
     answer = llm_generate(prompt, max_tokens)
+
+    if citations_enabled:
+        answer = fix_citation_numbers(answer, used_chunks)
 
     # citations: append the reference list so [1], [2] map to real sources
     if citations_enabled and answer and sources:
