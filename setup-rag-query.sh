@@ -2424,8 +2424,9 @@ def fix_citation_numbers(answer, chunks):
     Small local models sometimes cite the wrong number. For each sentence with
     a marker, compare the sentence words with every chunk (rare words count
     more) and remap the marker when another chunk matches clearly better than
-    the cited chunk. Drop markers that point outside the source list, and drop
-    a marker at the start of a sentence when the same sentence has another one.
+    the cited chunk. Drop markers that point outside the source list, move a
+    single marker at the start of a sentence to its end, and drop a marker at
+    the start of a sentence when the same sentence has another one.
     """
     if not answer or not chunks:
         return answer
@@ -2444,6 +2445,15 @@ def fix_citation_numbers(answer, chunks):
         sentences = re.split(r"(?<=[.!?])\s+", line)
         new_sentences = []
         for sentence in sentences:
+            # Move a single leading marker to the end: "[3] Foo." -> "Foo [3]."
+            lead = re.match(r"^\s*\[(\d+)\]\s*", sentence)
+            if lead and len(re.findall(r"\[\d+\]", sentence)) == 1:
+                sentence = sentence[lead.end():]
+                end = re.search(r"[.!?]+\s*$", sentence)
+                if end:
+                    sentence = sentence[:end.start()].rstrip() + f" [{lead.group(1)}]" + end.group(0)
+                else:
+                    sentence = sentence.rstrip() + f" [{lead.group(1)}]"
             sentence_tokens = _cite_tokens(sentence)
             best_idx, best_score, best_count = _best_chunk(
                 sentence, sentence_tokens, chunk_tokens, fn_tokens, filenames, weights)
@@ -4958,10 +4968,37 @@ def _retrieve(query, config, verbose):
     return chunks
 
 
+# Hosts that only give word definitions. A question in plain French ("Combien
+# ...", "Quand ...") sends these to the top of the web tier, but they never
+# hold an answer about the user's documents.
+_WEB_DICTIONARY_HOSTS = (
+    "lerobert.com", "larousse.fr", "wiktionary.org", "wordreference.com",
+    "reverso.net", "linguee.", "dict.cc", "deepl.com", "definitions.net",
+    "le-dictionnaire.com", "lalanguefrancaise.com", "cnrtl.fr",
+    "linternaute.fr/dictionnaire", "dictionnaire.leparisien.fr",
+    "collinsdictionary.com",
+)
+
+
+def _is_dictionary_result(result):
+    url = str(result.get("url", "") or "").lower()
+    host_path = url.split("://", 1)[-1]
+    return any(h in host_path for h in _WEB_DICTIONARY_HOSTS)
+
+
+def _filter_web_results(results):
+    """Drop dictionary and translation pages from web search results."""
+    return [r for r in (results or []) if not _is_dictionary_result(r)]
+
+
 def _web_search(query, verbose):
     """Run a web search, returning the raw results list."""
     from web_search import search_web
     results = search_web(query, max_results=3)
+    filtered = _filter_web_results(results)
+    if verbose and len(filtered) != len(results):
+        print(f"[WEB] Dropped {len(results) - len(filtered)} dictionary result(s)")
+    results = filtered
     if verbose:
         print(f"[WEB] {len(results)} results")
         for wr in results[:3]:
@@ -5274,7 +5311,9 @@ def main(query):
             full_cfg = {**config, "multipass_enabled": True, "hyde_enabled": True, "rerank_enabled": True}
             full_chunks = _retrieve(query, full_cfg, verbose)
             full_conf = _gate_score(query, full_chunks, config) if full_chunks else -1
-            if full_conf >= retrieval_confidence:
+            # Keep the earlier tier on a tie: a strict improvement is needed
+            # to replace chunks that already passed the gate.
+            if full_conf > retrieval_confidence:
                 chunks, retrieval_confidence, tier_used = full_chunks, full_conf, "full"
             print(f"[ADAPTIVE] Tier 3 (full): score {retrieval_confidence:.2f}")
 

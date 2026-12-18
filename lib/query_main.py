@@ -232,10 +232,37 @@ def _retrieve(query, config, verbose):
     return chunks
 
 
+# Hosts that only give word definitions. A question in plain French ("Combien
+# ...", "Quand ...") sends these to the top of the web tier, but they never
+# hold an answer about the user's documents.
+_WEB_DICTIONARY_HOSTS = (
+    "lerobert.com", "larousse.fr", "wiktionary.org", "wordreference.com",
+    "reverso.net", "linguee.", "dict.cc", "deepl.com", "definitions.net",
+    "le-dictionnaire.com", "lalanguefrancaise.com", "cnrtl.fr",
+    "linternaute.fr/dictionnaire", "dictionnaire.leparisien.fr",
+    "collinsdictionary.com",
+)
+
+
+def _is_dictionary_result(result):
+    url = str(result.get("url", "") or "").lower()
+    host_path = url.split("://", 1)[-1]
+    return any(h in host_path for h in _WEB_DICTIONARY_HOSTS)
+
+
+def _filter_web_results(results):
+    """Drop dictionary and translation pages from web search results."""
+    return [r for r in (results or []) if not _is_dictionary_result(r)]
+
+
 def _web_search(query, verbose):
     """Run a web search, returning the raw results list."""
     from web_search import search_web
     results = search_web(query, max_results=3)
+    filtered = _filter_web_results(results)
+    if verbose and len(filtered) != len(results):
+        print(f"[WEB] Dropped {len(results) - len(filtered)} dictionary result(s)")
+    results = filtered
     if verbose:
         print(f"[WEB] {len(results)} results")
         for wr in results[:3]:
@@ -548,7 +575,9 @@ def main(query):
             full_cfg = {**config, "multipass_enabled": True, "hyde_enabled": True, "rerank_enabled": True}
             full_chunks = _retrieve(query, full_cfg, verbose)
             full_conf = _gate_score(query, full_chunks, config) if full_chunks else -1
-            if full_conf >= retrieval_confidence:
+            # Keep the earlier tier on a tie: a strict improvement is needed
+            # to replace chunks that already passed the gate.
+            if full_conf > retrieval_confidence:
                 chunks, retrieval_confidence, tier_used = full_chunks, full_conf, "full"
             print(f"[ADAPTIVE] Tier 3 (full): score {retrieval_confidence:.2f}")
 

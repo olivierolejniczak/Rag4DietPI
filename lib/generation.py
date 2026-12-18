@@ -123,8 +123,9 @@ def fix_citation_numbers(answer, chunks):
     Small local models sometimes cite the wrong number. For each sentence with
     a marker, compare the sentence words with every chunk (rare words count
     more) and remap the marker when another chunk matches clearly better than
-    the cited chunk. Drop markers that point outside the source list, and drop
-    a marker at the start of a sentence when the same sentence has another one.
+    the cited chunk. Drop markers that point outside the source list, move a
+    single marker at the start of a sentence to its end, and drop a marker at
+    the start of a sentence when the same sentence has another one.
     """
     if not answer or not chunks:
         return answer
@@ -143,6 +144,15 @@ def fix_citation_numbers(answer, chunks):
         sentences = re.split(r"(?<=[.!?])\s+", line)
         new_sentences = []
         for sentence in sentences:
+            # Move a single leading marker to the end: "[3] Foo." -> "Foo [3]."
+            lead = re.match(r"^\s*\[(\d+)\]\s*", sentence)
+            if lead and len(re.findall(r"\[\d+\]", sentence)) == 1:
+                sentence = sentence[lead.end():]
+                end = re.search(r"[.!?]+\s*$", sentence)
+                if end:
+                    sentence = sentence[:end.start()].rstrip() + f" [{lead.group(1)}]" + end.group(0)
+                else:
+                    sentence = sentence.rstrip() + f" [{lead.group(1)}]"
             sentence_tokens = _cite_tokens(sentence)
             best_idx, best_score, best_count = _best_chunk(
                 sentence, sentence_tokens, chunk_tokens, fn_tokens, filenames, weights)
