@@ -798,7 +798,7 @@ ABSTENTION_MIN=0.05
 MAX_TIER=3
 
 # Citations (citations)
-CITATIONS_ENABLED=false
+CITATIONS_ENABLED=true
 
 # Memory
 MEMORY_ENABLED=true

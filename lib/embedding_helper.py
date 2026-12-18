@@ -1,6 +1,7 @@
 """FastEmbed embedding helper"""
 
 import os
+import warnings
 
 _model = None
 _model_name = None
@@ -32,7 +33,11 @@ def get_embedding(text, model_name=None):
     if _model is None or _model_name != model_name:
         from fastembed import TextEmbedding
         cache_dir = os.environ.get("FASTEMBED_CACHE_DIR", "./cache/fastembed")
-        _model = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
+        with warnings.catch_warnings():
+            # fastembed >=0.6 defaults multilingual-e5-large to mean pooling.
+            # That is the pooling the V2 index uses, so the warning is noise.
+            warnings.filterwarnings("ignore", message=".*mean pooling.*", category=UserWarning)
+            _model = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
         _model_name = model_name
     
     # Generate embedding
@@ -59,7 +64,11 @@ def get_embeddings_batch(texts, model_name=None, batch_size=32):
     if _model is None or _model_name != model_name:
         from fastembed import TextEmbedding
         cache_dir = os.environ.get("FASTEMBED_CACHE_DIR", "./cache/fastembed")
-        _model = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
+        with warnings.catch_warnings():
+            # fastembed >=0.6 defaults multilingual-e5-large to mean pooling.
+            # That is the pooling the V2 index uses, so the warning is noise.
+            warnings.filterwarnings("ignore", message=".*mean pooling.*", category=UserWarning)
+            _model = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
         _model_name = model_name
     
     _p = os.environ.get("RAH_PASSAGE_PREFIX", "")

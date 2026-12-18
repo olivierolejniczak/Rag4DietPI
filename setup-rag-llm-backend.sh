@@ -54,6 +54,7 @@ MODELS_DIR="$LLM_STATE_DIR/models"
 YAML_PATH="$LLM_STATE_DIR/llama-swap.yaml"
 SERVICE_NAME="rag-llm.service"
 LISTEN_ADDR="0.0.0.0:11434"     # expose sur le LAN (UI + API) ; reutilise le port d'Ollama
+LISTEN_PORT="${LISTEN_ADDR##*:}"
 SVC_USER="ragsvc"
 NPROC="$(nproc)"
 
@@ -312,7 +313,7 @@ models:
     ttl: 180
   "rag-default":
     cmd: /usr/local/bin/llama-server -m ${MODELS_DIR}/${M_DEFAULT} -c ${CTX_DEFAULT} --host 127.0.0.1 --port \${PORT} -t ${NPROC}
-    ttl: 180
+    ttl: 1800
   "rag-deep":
     cmd: /usr/local/bin/llama-server -m ${MODELS_DIR}/${M_DEEP} -c ${CTX_DEEP} --host 127.0.0.1 --port \${PORT} -t ${NPROC}
     ttl: 300
@@ -353,6 +354,31 @@ chown -R "$SVC_USER:$SVC_USER" "$LLM_STATE_DIR"
 chmod 750 "$LLM_STATE_DIR" "$MODELS_DIR"
 chmod 640 "$YAML_PATH"
 
+# Script de rechauffement : charge rag-default et rag-embed des le demarrage
+# pour que la premiere requete ne paie pas le chargement a froid (~40-60 s).
+WARMUP_SCRIPT="$LLM_STATE_DIR/warmup.sh"
+cat > "$WARMUP_SCRIPT" <<WARMUP
+#!/bin/bash
+# Genere par setup-rag-llm-backend.sh : rechauffe les modeles de requete.
+API="http://127.0.0.1:${LISTEN_PORT}/v1"
+LOG="${LLM_STATE_DIR}/warmup.log"
+(
+  for _ in \$(seq 1 30); do
+    curl -sf --max-time 2 "\$API/models" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  date -Iseconds
+  curl -s --max-time 240 "\$API/chat/completions" -H 'Content-Type: application/json' -d '{"model":"rag-default","messages":[{"role":"user","content":"ok"}],"max_tokens":1,"temperature":0}' >/dev/null &
+  P1=\$!
+  curl -s --max-time 240 "\$API/embeddings" -H 'Content-Type: application/json' -d '{"model":"rag-embed","input":"warmup"}' >/dev/null &
+  P2=\$!
+  wait \$P1 && echo "chat warm" || echo "chat warm failed"
+  wait \$P2 && echo "embed warm" || echo "embed warm failed"
+) >> "\$LOG" 2>&1 &
+WARMUP
+chmod 750 "$WARMUP_SCRIPT"
+chown "$SVC_USER:$SVC_USER" "$WARMUP_SCRIPT"
+
 log_info "Installation du service $SERVICE_NAME…"
 cat > "/etc/systemd/system/$SERVICE_NAME" <<SERVICE
 [Unit]
@@ -365,6 +391,8 @@ Type=simple
 User=${SVC_USER}
 Group=${SVC_USER}
 ExecStart=/usr/local/bin/llama-swap --config ${YAML_PATH} --listen ${LISTEN_ADDR}
+# Rechauffe les modeles en arriere-plan apres le demarrage (non bloquant).
+ExecStartPost=-${WARMUP_SCRIPT}
 Restart=on-failure
 RestartSec=3
 

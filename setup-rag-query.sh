@@ -5093,6 +5093,8 @@ def main(query):
     if verbose:
         print("[GENERATE] Generating answer...")
     
+    # Stage timings: retrieval (search + gate) vs generation phase.
+    t_generation_start = time.time()
     gen_cfg = {
         "max_context_chars": config["max_context_chars"],
         "num_predict": config["num_predict"],
@@ -5174,6 +5176,9 @@ def main(query):
                     answer = new_answer
                 retries += 1
 
+    t_generation = time.time() - t_generation_start
+    t_retrieval = t_generation_start - start_time
+
     # Grounding check
     grounding_score = 1.0
     if config["grounding_check_enabled"]:
@@ -5213,6 +5218,9 @@ def main(query):
     
     # Output
     elapsed = time.time() - start_time
+    
+    if debug or os.environ.get("RAH_TIMINGS", "false").lower() == "true":
+        print(f"[TIMING] retrieval {t_retrieval:.1f}s | generation {t_generation:.1f}s | total {elapsed:.1f}s", file=sys.stderr)
     
     if debug:
         debug_info = get_debug_info()

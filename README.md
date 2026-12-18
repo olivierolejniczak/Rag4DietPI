@@ -577,8 +577,8 @@ curl -L https://www.gutenberg.org/files/84/84-0.txt      -o ./documents/gutenber
 # 5) Fast grounded answer at the smallest tier (~25s)
 ./query.sh --ultrafast --source gutenberg "Who is Elizabeth Bennet and what is she like?"
 
-# 6) Default adaptive cascade, with citations
-./query.sh --citations --source gutenberg "How does Alice get to Wonderland?"
+# 6) Default adaptive cascade (citations are on by default)
+./query.sh --source gutenberg "How does Alice get to Wonderland?"
 
 # 7) Bound the work explicitly (cap escalation) and force multi-pass retrieval
 ./query.sh --max-tier 1 --multipass --source gutenberg "themes of ambition and consequence in Frankenstein"
@@ -743,6 +743,7 @@ RERANK_ENABLED=false
 ADAPTIVE_GATE_RERANK_ENABLED=true
 CRAG_ENABLED=false
 REFLECTION_ENABLED=true
+CITATIONS_ENABLED=true   # append a Sources list to each answer
 
 # Reranker (cross-encoder used by the adaptive gate)
 RERANK_MODEL=rank-T5-flan
@@ -811,6 +812,7 @@ All of this lives in `setup-rag-core.sh` and is written once to
 | `query.sh` | Query the system |
 | `agentic-query.sh` | Experimental: `query.sh` clone where the deep tier can use a ReAct-style loop instead of the fixed pipeline |
 | `status.sh` | Check system status |
+| `smoke-test.sh` | Run one known question end to end through `./query.sh` and check the answer |
 | `monitor.sh` | Real-time monitoring dashboard |
 | `evaluate.sh` | Run RAGAS quality evaluation |
 | `backup.sh` | Create backup |
@@ -831,6 +833,24 @@ All of this lives in `setup-rag-core.sh` and is written once to
 
 ## Troubleshooting
 
+### Quick live check
+
+Run one known question through the full pipeline and check the answer:
+
+```bash
+./smoke-test.sh                 # full default query, with the query cache off
+./smoke-test.sh --rag-only      # retrieval only, no LLM (faster)
+SMOKE_QUERY='...' SMOKE_EXPECT='regex' ./smoke-test.sh
+```
+
+It prints `PASS` and exits 0 when the answer matches. Otherwise it prints
+`FAIL` and exits 1. Stage timings print to stderr with `RAH_TIMINGS=true`:
+
+```bash
+RAH_TIMINGS=true ./query.sh --no-cache 'your question'
+# [TIMING] retrieval 17.4s | generation 66.6s | total 84.0s
+```
+
 ### Out of Memory (OOM)
 
 ```bash
@@ -849,6 +869,10 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 ### Qdrant Not Starting
 
+> `systemctl status qdrant` reports `could not be found` / `inactive` — that is
+> expected. Qdrant runs as the Docker container `qdrant`, not as a systemd unit.
+> Use `docker ps` and `docker logs qdrant`.
+
 ```bash
 # Check container logs
 docker logs qdrant
@@ -858,6 +882,12 @@ sudo chmod 777 /mnt/dietpi_userdata/qdrant
 ```
 
 ### LLM backend (llama-swap) not responding
+
+At start, `rag-llm.service` runs `/var/lib/rag-llm/warmup.sh` in the background.
+It preloads `rag-default` (chat) and `rag-embed` so the first query skips the
+cold model load. Check `/var/lib/rag-llm/warmup.log` for `chat warm` / `embed warm`.
+The default chat model stays loaded for 30 minutes after its last use
+(`ttl: 1800` in `llama-swap.yaml`).
 
 ```bash
 # Service logs
