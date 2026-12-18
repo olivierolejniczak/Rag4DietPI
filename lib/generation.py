@@ -51,39 +51,69 @@ def _cite_tokens(text):
         if len(t) >= 3 and t not in _CITE_STOPWORDS
     }
 
+def _chunk_idf(chunk_tokens):
+    """Weight each token by how rare it is across chunks (higher = rarer)."""
+    import math
+    n = max(len(chunk_tokens), 1)
+    df = {}
+    for toks in chunk_tokens:
+        for t in toks:
+            df[t] = df.get(t, 0) + 1
+    return {t: math.log((n + 1) / (c + 1)) + 0.5 for t, c in df.items()}
+
+def _best_chunk(tokens, chunk_tokens, weights):
+    """Return (index, weighted score, shared count) for the best chunk."""
+    best_idx, best_score, best_count = -1, 0.0, 0
+    for idx, ctoks in enumerate(chunk_tokens):
+        shared = tokens & ctoks
+        if not shared:
+            continue
+        score = sum(weights.get(t, 0.5) for t in shared)
+        if score > best_score:
+            best_idx, best_score, best_count = idx, score, len(shared)
+    return best_idx, best_score, best_count
+
 def fix_citation_numbers(answer, chunks):
     """Remap [n] markers to the chunk that best matches the cited sentence.
 
     Small local models sometimes cite the wrong number. For each sentence with
-    a marker, compare the sentence words with every chunk and remap the marker
-    when another chunk shares clearly more words than the cited chunk. Drop
-    markers that point outside the source list.
+    a marker, compare the sentence words with every chunk (rare words count
+    more) and remap the marker when another chunk matches clearly better than
+    the cited chunk. Drop markers that point outside the source list, and drop
+    a marker at the start of a sentence when the same sentence has another one.
     """
     if not answer or not chunks:
         return answer
     chunk_tokens = [_cite_tokens(c.get("text", "") if isinstance(c, dict) else str(c))
                     for c in chunks]
+    weights = _chunk_idf(chunk_tokens)
     total = len(chunks)
     out_lines = []
     for line in answer.splitlines():
-        def _replace(match):
-            num = int(match.group(1))
-            if num < 1 or num > total:
-                return ""
-            if not chunk_tokens:
-                return match.group(0)
-            sentence_tokens = _cite_tokens(match.string)
-            cited_score = len(sentence_tokens & chunk_tokens[num - 1])
-            best_idx = num - 1
-            best_score = cited_score
-            for idx, toks in enumerate(chunk_tokens):
-                score = len(sentence_tokens & toks)
-                if score > best_score:
-                    best_score, best_idx = score, idx
-            if (best_score >= cited_score + 1) and best_score >= 2:
-                return f"[{best_idx + 1}]"
-            return f"[{num}]"
-        out_lines.append(re.sub(r"\[(\d+)\]", _replace, line))
+        # Drop a marker at the start of a line when the line has another marker.
+        if (re.match(r"^\s*(?:\[\d+\]\s*)+", line)
+                and len(re.findall(r"\[\d+\]", line)) >= 2):
+            line = re.sub(r"^\s*(?:\[\d+\]\s*)+", "", line)
+        sentences = re.split(r"(?<=[.!?])\s+", line)
+        new_sentences = []
+        for sentence in sentences:
+            sentence_tokens = _cite_tokens(sentence)
+            best_idx, best_score, best_count = _best_chunk(
+                sentence_tokens, chunk_tokens, weights)
+
+            def _replace(match):
+                num = int(match.group(1))
+                if num < 1 or num > total:
+                    return ""
+                if best_idx < 0 or best_count < 2:
+                    return f"[{num}]"
+                cited_score = sum(weights.get(t, 0.5)
+                                  for t in sentence_tokens & chunk_tokens[num - 1])
+                if best_idx != num - 1 and best_score >= cited_score + 1.0:
+                    return f"[{best_idx + 1}]"
+                return f"[{num}]"
+            new_sentences.append(re.sub(r"\[(\d+)\]", _replace, sentence))
+        out_lines.append(" ".join(new_sentences))
     return "\n".join(out_lines)
 
 def ensure_citations(answer, chunks, min_score=2):
@@ -98,6 +128,7 @@ def ensure_citations(answer, chunks, min_score=2):
         return answer
     chunk_tokens = [_cite_tokens(c.get("text", "") if isinstance(c, dict) else str(c))
                     for c in chunks]
+    weights = _chunk_idf(chunk_tokens)
     out_lines = []
     for line in answer.splitlines():
         if not line.strip():
@@ -110,12 +141,8 @@ def ensure_citations(answer, chunks, min_score=2):
                 new_parts.append(part)
                 continue
             toks = _cite_tokens(part)
-            best_idx, best_score = -1, 0
-            for idx, ctoks in enumerate(chunk_tokens):
-                score = len(toks & ctoks)
-                if score > best_score:
-                    best_idx, best_score = idx, score
-            if best_idx >= 0 and best_score >= min_score:
+            best_idx, best_score, best_count = _best_chunk(toks, chunk_tokens, weights)
+            if best_idx >= 0 and best_count >= min_score:
                 m = re.search(r"[.!?]+\s*$", part)
                 if m:
                     part = part[:m.start()] + f" [{best_idx + 1}]" + m.group(0)
