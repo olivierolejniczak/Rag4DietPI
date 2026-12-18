@@ -61,16 +61,60 @@ def _chunk_idf(chunk_tokens):
             df[t] = df.get(t, 0) + 1
     return {t: math.log((n + 1) / (c + 1)) + 0.5 for t, c in df.items()}
 
-def _best_chunk(tokens, chunk_tokens, weights):
+_MONTHS = {
+    "janvier": 1, "january": 1, "fevrier": 2, "february": 2,
+    "mars": 3, "march": 3, "avril": 4, "april": 4, "mai": 5, "may": 5,
+    "juin": 6, "june": 6, "juillet": 7, "july": 7, "aout": 8, "august": 8,
+    "septembre": 9, "september": 9, "octobre": 10, "october": 10,
+    "novembre": 11, "november": 11, "decembre": 12, "december": 12,
+}
+_FILE_EXT = {"pdf", "docx", "doc", "png", "jpg", "jpeg", "xlsx", "txt", "csv", "md"}
+
+def _ascii_lower(text):
+    import unicodedata
+    text = unicodedata.normalize("NFKD", text or "")
+    return text.encode("ascii", "ignore").decode().lower()
+
+def _filename_tokens(chunks):
+    return [{
+        t for t in re.findall(r"[a-z0-9]+", _ascii_lower(c.get("filename", "")))
+        if len(t) >= 2 and t not in _FILE_EXT
+    } for c in chunks]
+
+def _filename_boost(sentence, filename):
+    """Strong boost when the sentence names a month+year in the filename."""
+    if not sentence or not filename:
+        return 0.0
+    s = _ascii_lower(sentence)
+    fn = _ascii_lower(filename)
+    for m in re.finditer(r"([a-z]+)\s+(\d{4})", s):
+        month = _MONTHS.get(m.group(1))
+        if not month:
+            continue
+        year = int(m.group(2))
+        if (f"{year}{month:02d}" in fn or f"{year % 100:02d}{month:02d}" in fn
+                or (m.group(1) in fn and str(year) in fn)):
+            return 3.0
+    return 0.0
+
+def _score_chunk(sentence, tokens, idx, chunk_tokens, fn_tokens, filenames, weights):
+    shared = tokens & chunk_tokens[idx]
+    score = sum(weights.get(t, 0.5) for t in shared)
+    for t in shared & fn_tokens[idx]:
+        score += weights.get(t, 0.5)  # words from the filename count twice
+    score += _filename_boost(sentence, filenames[idx] if idx < len(filenames) else "")
+    return score, len(shared)
+
+def _best_chunk(sentence, tokens, chunk_tokens, fn_tokens, filenames, weights):
     """Return (index, weighted score, shared count) for the best chunk."""
     best_idx, best_score, best_count = -1, 0.0, 0
     for idx, ctoks in enumerate(chunk_tokens):
-        shared = tokens & ctoks
-        if not shared:
+        if not (tokens & ctoks):
             continue
-        score = sum(weights.get(t, 0.5) for t in shared)
+        score, count = _score_chunk(
+            sentence, tokens, idx, chunk_tokens, fn_tokens, filenames, weights)
         if score > best_score:
-            best_idx, best_score, best_count = idx, score, len(shared)
+            best_idx, best_score, best_count = idx, score, count
     return best_idx, best_score, best_count
 
 def fix_citation_numbers(answer, chunks):
@@ -86,6 +130,8 @@ def fix_citation_numbers(answer, chunks):
         return answer
     chunk_tokens = [_cite_tokens(c.get("text", "") if isinstance(c, dict) else str(c))
                     for c in chunks]
+    fn_tokens = _filename_tokens([c if isinstance(c, dict) else {} for c in chunks])
+    filenames = [c.get("filename", "") if isinstance(c, dict) else "" for c in chunks]
     weights = _chunk_idf(chunk_tokens)
     total = len(chunks)
     out_lines = []
@@ -99,7 +145,7 @@ def fix_citation_numbers(answer, chunks):
         for sentence in sentences:
             sentence_tokens = _cite_tokens(sentence)
             best_idx, best_score, best_count = _best_chunk(
-                sentence_tokens, chunk_tokens, weights)
+                sentence, sentence_tokens, chunk_tokens, fn_tokens, filenames, weights)
 
             def _replace(match):
                 num = int(match.group(1))
@@ -107,8 +153,9 @@ def fix_citation_numbers(answer, chunks):
                     return ""
                 if best_idx < 0 or best_count < 2:
                     return f"[{num}]"
-                cited_score = sum(weights.get(t, 0.5)
-                                  for t in sentence_tokens & chunk_tokens[num - 1])
+                cited_score, _ = _score_chunk(
+                    sentence, sentence_tokens, num - 1, chunk_tokens,
+                    fn_tokens, filenames, weights)
                 if best_idx != num - 1 and best_score >= cited_score + 1.0:
                     return f"[{best_idx + 1}]"
                 return f"[{num}]"
@@ -128,6 +175,8 @@ def ensure_citations(answer, chunks, min_score=2):
         return answer
     chunk_tokens = [_cite_tokens(c.get("text", "") if isinstance(c, dict) else str(c))
                     for c in chunks]
+    fn_tokens = _filename_tokens([c if isinstance(c, dict) else {} for c in chunks])
+    filenames = [c.get("filename", "") if isinstance(c, dict) else "" for c in chunks]
     weights = _chunk_idf(chunk_tokens)
     out_lines = []
     for line in answer.splitlines():
@@ -141,7 +190,8 @@ def ensure_citations(answer, chunks, min_score=2):
                 new_parts.append(part)
                 continue
             toks = _cite_tokens(part)
-            best_idx, best_score, best_count = _best_chunk(toks, chunk_tokens, weights)
+            best_idx, best_score, best_count = _best_chunk(
+                part, toks, chunk_tokens, fn_tokens, filenames, weights)
             if best_idx >= 0 and best_count >= min_score:
                 m = re.search(r"[.!?]+\s*$", part)
                 if m:
