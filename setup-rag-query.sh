@@ -1856,7 +1856,8 @@ def _rank_by_best_collection(chunks, query=None):
     the mean of its two best cross-encoder scores and promote the winner.
     A collection whose top chunks name a query word in their filename or path
     gets a small bonus, because a stray book in a wrong folder can otherwise
-    outscore the folder that is really about the topic.
+    outscore the folder that is really about the topic. If the winner has no
+    anchor match, all chunks are ranked by cross-encoder score instead.
     Chunks from other collections stay as fallback when the winner has fewer
     than top_k chunks.
     """
@@ -1875,6 +1876,11 @@ def _rank_by_best_collection(chunks, query=None):
         return value
 
     winner = max(by_collection, key=lambda name: strength(by_collection[name]))
+    # When the winner has no filename/path anchor, its lead is weak: rank all
+    # collections together by cross-encoder score so a strong chunk from
+    # another folder is not hidden behind weak chunks of the winner.
+    if not (query and _anchor_ratio(query, by_collection[winner]) >= _ANCHOR_MIN_RATIO):
+        return sorted(chunks, key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)
     winners = by_collection.pop(winner)
     others = [chunk for items in by_collection.values() for chunk in items]
     winners.sort(key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)

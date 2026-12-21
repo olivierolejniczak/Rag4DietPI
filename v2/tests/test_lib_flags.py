@@ -49,6 +49,16 @@ class Flags(unittest.TestCase):
         # Filename/path anchor bonus promotes the folder that matches the query.
         out = h._rank_by_best_collection(chunks, query="apt install")
         self.assertEqual([c["collection"] for c in out], ["articles_linux", "articles_linux", "maisons", "maisons"])
+        # Winner without a path anchor: rank all collections by score together.
+        mixed = [
+            {"collection": "maisons", "rerank_score": 0.30, "filepath": "documents/[MAISONS]/book/other.pdf"},
+            {"collection": "maisons", "rerank_score": 0.75, "filepath": "documents/[MAISONS]/book/guide.pdf"},
+            {"collection": "articles_linux", "rerank_score": 0.72, "filepath": "documents/[ARTICLES_LINUX]/manual.pdf"},
+            {"collection": "maisons", "rerank_score": 0.70, "filepath": "documents/[MAISONS]/book/notes.pdf"},
+            {"collection": "articles_linux", "rerank_score": 0.71, "filepath": "documents/[ARTICLES_LINUX]/notes.pdf"},
+        ]
+        out = h._rank_by_best_collection(mixed, query="zfs repair")
+        self.assertEqual([c["rerank_score"] for c in out], [0.75, 0.72, 0.71, 0.70, 0.30])
         # One collection: order is unchanged.
         only = [c for c in chunks if c["collection"] == "maisons"]
         self.assertEqual(h._rank_by_best_collection(only, query="apt"), only)
