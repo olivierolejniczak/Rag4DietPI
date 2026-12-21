@@ -53,6 +53,42 @@ class Flags(unittest.TestCase):
         only = [c for c in chunks if c["collection"] == "maisons"]
         self.assertEqual(h._rank_by_best_collection(only, query="apt"), only)
 
+    def test_anchor_joined_path_token(self):
+        import hybrid_search as h
+        chunks = [
+            {"collection": "articles_linux", "rerank_score": 0.59, "filepath": "documents/[Articles-Linux+]/820-2315.pdf"},
+            {"collection": "articles_linux", "rerank_score": 0.57, "filepath": "documents/[Articles-Linux+]/820-2315.pdf"},
+            {"collection": "maisons", "rerank_score": 0.54, "filepath": "documents/[MAISONS]/contrat-KevinBOUTAMINE/8-Reçu dépôt de garantie.docx"},
+            {"collection": "maisons", "rerank_score": 0.50, "filepath": "documents/[MAISONS]/contrat-KevinBOUTAMINE/Quittance.docx"},
+        ]
+        out = h._rank_by_best_collection(chunks, query="Quel est le montant du dépôt de garantie de Kevin BOUTAMINE ?")
+        self.assertEqual([c["collection"] for c in out][:2], ["maisons", "maisons"])
+
+    def test_dictionary_web_filter(self):
+        import query_main as q
+        res = [{"url": "https://www.larousse.fr/dictionnaires/francais/depot"},
+               {"url": "https://www.lerobert.com/definition/garantie"},
+               {"url": "https://example.org/page"}]
+        self.assertEqual(q._filter_web_results(res), [res[2]])
+
+    def test_leading_citation_marker(self):
+        import generation as g
+        chunks = [{"text": "Le depot de garantie est de 420 euros."}]
+        self.assertEqual(g.fix_citation_numbers("[1] Le depot de garantie est de 420 euros.", chunks),
+                         "Le depot de garantie est de 420 euros [1].")
+
+    def test_early_stop_rule(self):
+        import query_main as q
+        query = "Quel est le montant du dépôt de garantie de Kevin BOUTAMINE ?"
+        good = [{"text": "Kevin BOUTAMINE a verse un depot de garantie de 420 euros."}]
+        empty = [{"text": "Texte sans nom."}]
+        # No gain + all entities found -> stop.
+        self.assertTrue(q._should_stop_escalation(query, good, False))
+        # Gain -> do not stop.
+        self.assertFalse(q._should_stop_escalation(query, good, True))
+        # Missing entities -> do not stop.
+        self.assertFalse(q._should_stop_escalation(query, empty, False))
+
     def test_fallback_embedding_guard_and_prefix(self):
         import llm_helper as l
         class Resp:

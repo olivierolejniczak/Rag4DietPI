@@ -5067,6 +5067,12 @@ def _gate_score(query, chunks, config):
     return top
 
 
+def _should_stop_escalation(query, chunks, improved):
+    """Stop after tier 1 when it gave no gain and the top chunks hold all
+    query entities: web and full will not add much."""
+    return (not improved) and compute_entity_coverage(query, chunks) >= 1.0
+
+
 def _print_rag_only(chunks, config):
     """Print retrieved documents without invoking the LLM (--rag-only)."""
     print("\n=== Retrieved Documents ===\n")
@@ -5299,8 +5305,7 @@ def main(query):
             print(f"[ADAPTIVE] Tier 1 (multi-pass): score {retrieval_confidence:.2f}")
             # Stop escalating when this tier gave no gain and the top chunks
             # already hold every query entity: web and full will not add much.
-            if (not mp_improved
-                    and compute_entity_coverage(query, chunks) >= 1.0):
+            if _should_stop_escalation(query, chunks, mp_improved):
                 print("[ADAPTIVE] No gain and all query entities found; stop escalation")
                 max_tier = min(max_tier, 1)
 
