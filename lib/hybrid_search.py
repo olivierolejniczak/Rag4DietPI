@@ -394,6 +394,9 @@ the what how who where when which does do is are of to in on for and
 """.split())
 _ANCHOR_BONUS = 0.10
 _ANCHOR_MIN_RATIO = 0.5
+# No-anchor case: keep only chunks close to the best cross-encoder score so
+# weak chunks from unrelated folders do not fill the top_k list.
+_MIX_MARGIN = 0.95
 
 def _match_tokens(text):
     """Lowercase, unaccented alphanumeric tokens for filename/path matching."""
@@ -431,9 +434,9 @@ def _rank_by_best_collection(chunks, query=None):
     A collection whose top chunks name a query word in their filename or path
     gets a small bonus, because a stray book in a wrong folder can otherwise
     outscore the folder that is really about the topic. If the winner has no
-    anchor match, all chunks are ranked by cross-encoder score instead.
-    Chunks from other collections stay as fallback when the winner has fewer
-    than top_k chunks.
+    anchor match, all chunks are ranked by cross-encoder score; chunks from
+    other collections are kept only if their score is at least _MIX_MARGIN
+    times the winner's best score, so only strong outside evidence mixes in.
     """
     by_collection = {}
     for chunk in chunks:
@@ -454,7 +457,14 @@ def _rank_by_best_collection(chunks, query=None):
     # collections together by cross-encoder score so a strong chunk from
     # another folder is not hidden behind weak chunks of the winner.
     if not (query and _anchor_ratio(query, by_collection[winner]) >= _ANCHOR_MIN_RATIO):
-        return sorted(chunks, key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)
+        winner_chunks = by_collection[winner]
+        best = max((float(r.get("rerank_score", 0) or 0) for r in winner_chunks), default=0.0)
+        cutoff = best * _MIX_MARGIN if best > 0 else float("-inf")
+        kept = [
+            r for r in chunks
+            if r.get("collection") == winner or float(r.get("rerank_score", 0) or 0) >= cutoff
+        ]
+        return sorted(kept, key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)
     winners = by_collection.pop(winner)
     others = [chunk for items in by_collection.values() for chunk in items]
     winners.sort(key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)

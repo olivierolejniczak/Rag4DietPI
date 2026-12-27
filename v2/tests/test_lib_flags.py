@@ -49,16 +49,19 @@ class Flags(unittest.TestCase):
         # Filename/path anchor bonus promotes the folder that matches the query.
         out = h._rank_by_best_collection(chunks, query="apt install")
         self.assertEqual([c["collection"] for c in out], ["articles_linux", "articles_linux", "maisons", "maisons"])
-        # Winner without a path anchor: rank all collections by score together.
+        # Winner without a path anchor: rank all collections by score together;
+        # keep winner chunks, and other-folder chunks only if close to the best.
         mixed = [
             {"collection": "maisons", "rerank_score": 0.30, "filepath": "documents/[MAISONS]/book/other.pdf"},
             {"collection": "maisons", "rerank_score": 0.75, "filepath": "documents/[MAISONS]/book/guide.pdf"},
+            {"collection": "articles_linux", "rerank_score": 0.70, "filepath": "documents/[ARTICLES_LINUX]/weak.pdf"},
             {"collection": "articles_linux", "rerank_score": 0.72, "filepath": "documents/[ARTICLES_LINUX]/manual.pdf"},
-            {"collection": "maisons", "rerank_score": 0.70, "filepath": "documents/[MAISONS]/book/notes.pdf"},
-            {"collection": "articles_linux", "rerank_score": 0.71, "filepath": "documents/[ARTICLES_LINUX]/notes.pdf"},
+            {"collection": "maisons", "rerank_score": 0.73, "filepath": "documents/[MAISONS]/book/notes.pdf"},
+            {"collection": "articles_linux", "rerank_score": 0.74, "filepath": "documents/[ARTICLES_LINUX]/notes.pdf"},
         ]
         out = h._rank_by_best_collection(mixed, query="zfs repair")
-        self.assertEqual([c["rerank_score"] for c in out], [0.75, 0.72, 0.71, 0.70, 0.30])
+        self.assertEqual([c["rerank_score"] for c in out], [0.75, 0.74, 0.73, 0.72, 0.30])
+        self.assertEqual([c["collection"] for c in out], ["maisons", "articles_linux", "maisons", "articles_linux", "maisons"])
         # One collection: order is unchanged.
         only = [c for c in chunks if c["collection"] == "maisons"]
         self.assertEqual(h._rank_by_best_collection(only, query="apt"), only)
@@ -96,8 +99,18 @@ class Flags(unittest.TestCase):
         self.assertTrue(q._should_stop_escalation(query, good, False))
         # Gain -> do not stop.
         self.assertFalse(q._should_stop_escalation(query, good, True))
-        # Missing entities -> do not stop.
+        # Missing entities -> do not stop on the base rule.
         self.assertFalse(q._should_stop_escalation(query, empty, False))
+        # No gain + entity coverage did not rise -> stop.
+        zfs = "Comment réparer un disque ZFS sous FreeBSD ?"
+        only_zfs = [{"text": "ZFS description and pool commands."}]
+        self.assertTrue(q._should_stop_escalation(zfs, only_zfs, False, previous_coverage=0.5))
+        # No gain but coverage rose (partial) -> do not stop.
+        three = "Quel est le tarif de Kevin BOUTAMINE à Caen ?"
+        partial = [{"text": "Kevin BOUTAMINE a payé."}]
+        self.assertFalse(q._should_stop_escalation(three, partial, False, previous_coverage=0.0))
+        # No gain + coverage unchanged -> stop.
+        self.assertTrue(q._should_stop_escalation(three, partial, False, previous_coverage=2.0 / 3.0))
 
     def test_fallback_embedding_guard_and_prefix(self):
         import llm_helper as l

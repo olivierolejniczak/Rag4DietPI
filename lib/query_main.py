@@ -328,10 +328,20 @@ def _gate_score(query, chunks, config):
     return top
 
 
-def _should_stop_escalation(query, chunks, improved):
-    """Stop after tier 1 when it gave no gain and the top chunks hold all
-    query entities: web and full will not add much."""
-    return (not improved) and compute_entity_coverage(query, chunks) >= 1.0
+def _should_stop_escalation(query, chunks, improved, previous_coverage=None):
+    """Stop when a tier gave no gain and did not help the evidence.
+
+    Two cases: the top chunks already hold all query entities, or this tier
+    did not raise entity coverage at all (it found no new query identifier).
+    """
+    if improved:
+        return False
+    coverage = compute_entity_coverage(query, chunks)
+    if coverage >= 1.0:
+        return True
+    if previous_coverage is not None and coverage <= previous_coverage:
+        return True
+    return False
 
 
 def _print_rag_only(chunks, config):
@@ -543,6 +553,7 @@ def main(query):
         # corpus identifiers - addresses, unit codes - blind HyDE can't guess).
         if retrieval_confidence < esc and max_tier >= 1:
             print("[ADAPTIVE] Escalating -> tier 1 (multi-pass)")
+            tier_coverage = compute_entity_coverage(query, chunks)
             mp_cfg = {**config, "multipass_enabled": True, "rerank_enabled": True, "hyde_enabled": False}
             mp_chunks = _retrieve(query, mp_cfg, verbose)
 
@@ -564,22 +575,28 @@ def main(query):
             if mp_improved:
                 chunks, retrieval_confidence, tier_used = mp_chunks, mp_conf, "rag+multipass"
             print(f"[ADAPTIVE] Tier 1 (multi-pass): score {retrieval_confidence:.2f}")
-            # Stop escalating when this tier gave no gain and the top chunks
-            # already hold every query entity: web and full will not add much.
-            if _should_stop_escalation(query, chunks, mp_improved):
-                print("[ADAPTIVE] No gain and all query entities found; stop escalation")
+            # Stop escalating when this tier gave no gain and did not add a
+            # query entity: web and full will not add much.
+            if _should_stop_escalation(query, chunks, mp_improved, previous_coverage=tier_coverage):
+                print("[ADAPTIVE] No gain and no new query entity; stop escalation")
                 max_tier = min(max_tier, 1)
 
         # Tier 2: web fallback (keep-best: web noise must never degrade the answer)
         if retrieval_confidence < esc and max_tier >= 2 and config["web_search_enabled"]:
             print("[ADAPTIVE] Escalating -> tier 2 (web search)")
+            tier_coverage = compute_entity_coverage(query, chunks)
+            web_improved = False
             web_results = _web_search(query, verbose)
             if web_results:
                 cand = _add_web_chunks(chunks, web_results)
                 cand_conf = _gate_score(query, cand, config)
                 if cand_conf > retrieval_confidence:
                     chunks, retrieval_confidence, tier_used = cand, cand_conf, tier_used + "+web"
+                    web_improved = True
             print(f"[ADAPTIVE] Tier 2 (web): score {retrieval_confidence:.2f}")
+            if _should_stop_escalation(query, chunks, web_improved, previous_coverage=tier_coverage):
+                print("[ADAPTIVE] No gain and no new query entity; stop escalation")
+                max_tier = min(max_tier, 2)
 
         # Tier 3: full retrieval (multi-pass + HyDE + rerank), keep-best.
         # Web chunks, if they helped, are already preserved in `chunks` above.

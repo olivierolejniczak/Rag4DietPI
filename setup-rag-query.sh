@@ -1820,6 +1820,9 @@ the what how who where when which does do is are of to in on for and
 """.split())
 _ANCHOR_BONUS = 0.10
 _ANCHOR_MIN_RATIO = 0.5
+# No-anchor case: keep only chunks close to the best cross-encoder score so
+# weak chunks from unrelated folders do not fill the top_k list.
+_MIX_MARGIN = 0.95
 
 def _match_tokens(text):
     """Lowercase, unaccented alphanumeric tokens for filename/path matching."""
@@ -1857,9 +1860,9 @@ def _rank_by_best_collection(chunks, query=None):
     A collection whose top chunks name a query word in their filename or path
     gets a small bonus, because a stray book in a wrong folder can otherwise
     outscore the folder that is really about the topic. If the winner has no
-    anchor match, all chunks are ranked by cross-encoder score instead.
-    Chunks from other collections stay as fallback when the winner has fewer
-    than top_k chunks.
+    anchor match, all chunks are ranked by cross-encoder score; chunks from
+    other collections are kept only if their score is at least _MIX_MARGIN
+    times the winner's best score, so only strong outside evidence mixes in.
     """
     by_collection = {}
     for chunk in chunks:
@@ -1880,7 +1883,14 @@ def _rank_by_best_collection(chunks, query=None):
     # collections together by cross-encoder score so a strong chunk from
     # another folder is not hidden behind weak chunks of the winner.
     if not (query and _anchor_ratio(query, by_collection[winner]) >= _ANCHOR_MIN_RATIO):
-        return sorted(chunks, key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)
+        winner_chunks = by_collection[winner]
+        best = max((float(r.get("rerank_score", 0) or 0) for r in winner_chunks), default=0.0)
+        cutoff = best * _MIX_MARGIN if best > 0 else float("-inf")
+        kept = [
+            r for r in chunks
+            if r.get("collection") == winner or float(r.get("rerank_score", 0) or 0) >= cutoff
+        ]
+        return sorted(kept, key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)
     winners = by_collection.pop(winner)
     others = [chunk for items in by_collection.values() for chunk in items]
     winners.sort(key=lambda r: float(r.get("rerank_score", 0) or 0), reverse=True)
@@ -5073,10 +5083,20 @@ def _gate_score(query, chunks, config):
     return top
 
 
-def _should_stop_escalation(query, chunks, improved):
-    """Stop after tier 1 when it gave no gain and the top chunks hold all
-    query entities: web and full will not add much."""
-    return (not improved) and compute_entity_coverage(query, chunks) >= 1.0
+def _should_stop_escalation(query, chunks, improved, previous_coverage=None):
+    """Stop when a tier gave no gain and did not help the evidence.
+
+    Two cases: the top chunks already hold all query entities, or this tier
+    did not raise entity coverage at all (it found no new query identifier).
+    """
+    if improved:
+        return False
+    coverage = compute_entity_coverage(query, chunks)
+    if coverage >= 1.0:
+        return True
+    if previous_coverage is not None and coverage <= previous_coverage:
+        return True
+    return False
 
 
 def _print_rag_only(chunks, config):
@@ -5288,6 +5308,7 @@ def main(query):
         # corpus identifiers - addresses, unit codes - blind HyDE can't guess).
         if retrieval_confidence < esc and max_tier >= 1:
             print("[ADAPTIVE] Escalating -> tier 1 (multi-pass)")
+            tier_coverage = compute_entity_coverage(query, chunks)
             mp_cfg = {**config, "multipass_enabled": True, "rerank_enabled": True, "hyde_enabled": False}
             mp_chunks = _retrieve(query, mp_cfg, verbose)
 
@@ -5309,22 +5330,28 @@ def main(query):
             if mp_improved:
                 chunks, retrieval_confidence, tier_used = mp_chunks, mp_conf, "rag+multipass"
             print(f"[ADAPTIVE] Tier 1 (multi-pass): score {retrieval_confidence:.2f}")
-            # Stop escalating when this tier gave no gain and the top chunks
-            # already hold every query entity: web and full will not add much.
-            if _should_stop_escalation(query, chunks, mp_improved):
-                print("[ADAPTIVE] No gain and all query entities found; stop escalation")
+            # Stop escalating when this tier gave no gain and did not add a
+            # query entity: web and full will not add much.
+            if _should_stop_escalation(query, chunks, mp_improved, previous_coverage=tier_coverage):
+                print("[ADAPTIVE] No gain and no new query entity; stop escalation")
                 max_tier = min(max_tier, 1)
 
         # Tier 2: web fallback (keep-best: web noise must never degrade the answer)
         if retrieval_confidence < esc and max_tier >= 2 and config["web_search_enabled"]:
             print("[ADAPTIVE] Escalating -> tier 2 (web search)")
+            tier_coverage = compute_entity_coverage(query, chunks)
+            web_improved = False
             web_results = _web_search(query, verbose)
             if web_results:
                 cand = _add_web_chunks(chunks, web_results)
                 cand_conf = _gate_score(query, cand, config)
                 if cand_conf > retrieval_confidence:
                     chunks, retrieval_confidence, tier_used = cand, cand_conf, tier_used + "+web"
+                    web_improved = True
             print(f"[ADAPTIVE] Tier 2 (web): score {retrieval_confidence:.2f}")
+            if _should_stop_escalation(query, chunks, web_improved, previous_coverage=tier_coverage):
+                print("[ADAPTIVE] No gain and no new query entity; stop escalation")
+                max_tier = min(max_tier, 2)
 
         # Tier 3: full retrieval (multi-pass + HyDE + rerank), keep-best.
         # Web chunks, if they helped, are already preserved in `chunks` above.
