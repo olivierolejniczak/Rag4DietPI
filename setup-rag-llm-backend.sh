@@ -226,8 +226,30 @@ install_llama_server() {
     log_ok "llama-server compile et installe dans /usr/local/bin."
 }
 
+install_llama_server_turbo() {
+    # TurboQuant+ (TheTom/llama-cpp-turboquant) : compression du cache KV
+    # (types turbo2..6, rotation WHT). Le binaire amont ne les accepte pas.
+    # Seuls les tiers de chat l'utilisent (cache K q8_0 + V turbo3) ; rag-embed
+    # reste sur llama-server amont.
+    local src="/usr/local/src/llama-cpp-turboquant"
+    local bin="$src/build/bin/llama-server"
+    if [ -x "$bin" ] && "$bin" --help 2>&1 | grep -q 'turbo3'; then
+        log_ok "llama-server TurboQuant deja compile ($bin)."
+        return 0
+    fi
+    log_info "Compilation de llama-server TurboQuant (fork TheTom/llama-cpp-turboquant) — peut durer plusieurs minutes…"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake git libcurl4-openssl-dev >/dev/null
+    if [ ! -d "$src/.git" ]; then
+        git clone --depth 1 -b feature/turboquant-kv-cache https://github.com/TheTom/llama-cpp-turboquant "$src"
+    fi
+    cmake -S "$src" -B "$src/build" -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release >/dev/null
+    cmake --build "$src/build" --config Release -j"$NPROC" --target llama-server >/dev/null
+    log_ok "llama-server TurboQuant compile : $bin."
+}
+
 install_llama_swap
 install_llama_server
+install_llama_server_turbo
 
 # ============================================================================
 # Phase B - Modeles GGUF selon le profil RAM
@@ -305,17 +327,19 @@ hf_download "$REPO_EMB" "$FILE_EMB" "$MODELS_DIR/$FILE_EMB"
 log_info "Generation de $YAML_PATH…"
 cat > "$YAML_PATH" <<YAML
 # Configuration llama-swap - generee par setup-rag-llm-backend.sh
-# Profil : ${RAM_GB} Go RAM, ${NPROC} threads. Ne pas editer a la main :
+# Profil : ${RAM_GB} Go RAM, ${NPROC} threads. Cache KV TurboQuant (K q8_0 + V turbo3)
+# pour les tiers de chat : cache KV 2,75x plus petit, decodage ~9% plus rapide.
+# Ne pas editer a la main :
 # relancez setup-rag-llm-backend.sh pour regenerer.
 models:
   "rag-quick":
-    cmd: /usr/local/bin/llama-server -m ${MODELS_DIR}/${M_QUICK} -c ${CTX_QUICK} --host 127.0.0.1 --port \${PORT} -t ${NPROC}
+    cmd: /usr/local/src/llama-cpp-turboquant/build/bin/llama-server -m ${MODELS_DIR}/${M_QUICK} -c ${CTX_QUICK} --host 127.0.0.1 --port \${PORT} -t ${NPROC} -ctk q8_0 -ctv turbo3
     ttl: 180
   "rag-default":
-    cmd: /usr/local/bin/llama-server -m ${MODELS_DIR}/${M_DEFAULT} -c ${CTX_DEFAULT} --host 127.0.0.1 --port \${PORT} -t ${NPROC}
+    cmd: /usr/local/src/llama-cpp-turboquant/build/bin/llama-server -m ${MODELS_DIR}/${M_DEFAULT} -c ${CTX_DEFAULT} --host 127.0.0.1 --port \${PORT} -t ${NPROC} -ctk q8_0 -ctv turbo3
     ttl: 1800
   "rag-deep":
-    cmd: /usr/local/bin/llama-server -m ${MODELS_DIR}/${M_DEEP} -c ${CTX_DEEP} --host 127.0.0.1 --port \${PORT} -t ${NPROC}
+    cmd: /usr/local/src/llama-cpp-turboquant/build/bin/llama-server -m ${MODELS_DIR}/${M_DEEP} -c ${CTX_DEEP} --host 127.0.0.1 --port \${PORT} -t ${NPROC} -ctk q8_0 -ctv turbo3
     ttl: 300
   "rag-embed":
     cmd: /usr/local/bin/llama-server -m ${MODELS_DIR}/${FILE_EMB} --embeddings --pooling ${EMB_POOLING} -c 512 --host 127.0.0.1 --port \${PORT} -t ${NPROC}

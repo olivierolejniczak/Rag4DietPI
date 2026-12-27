@@ -115,6 +115,7 @@ For non-DietPi systems, simply:
 - **Adaptive Models**: Embedding model selection based on RAM
 - **Qdrant Low-Memory Mode**: Disk-based storage for systems <8GB RAM
 - **Tiered Performance**: Quick/Default/Deep query modes
+- **TurboQuant+ KV Cache**: Chat tiers use compressed KV cache (K q8_0, V turbo3) — 2.75× smaller cache, ~9% faster decoding, ~1% perplexity cost
 - **Query Caching**: Query-level response cache with TTL
 
 ## Quick Start
@@ -544,6 +545,7 @@ box described above — no GPU. Treat them as order-of-magnitude, not guarantees
 | **End-to-end answer** (`--ultrafast`, 1.5B) | **~25 s / query** | Includes generation; produces a correct, grounded answer (French corpus). |
 | End-to-end answer (`--full`, 4B + CRAG) | minutes | Deepest tier, optional web fallback. |
 | Reranking (optional pass, if `RERANK_ENABLED=true`) | **+~6 s / query** | ~1000× the raw retrieval cost, and it *lowered* accuracy in benchmarks — hence off by default (see below). The adaptive gate still uses the cross-encoder for scoring unless `ADAPTIVE_GATE_RERANK_ENABLED=false`. |
+| **TurboQuant+ KV cache** (`rag-default`, ctx 8192, CPU) | KV **288 → 105 MiB**, decode **8.93 → 9.73 tok/s** | Measured with a real 1322-token prompt (3-run median, temp 0). Cache is K q8_0 + V turbo3. Perplexity +1.0% (6.31 → 6.37); full end-to-end queries were within noise (27–77 s before and after). |
 
 The practical takeaway: **retrieval is fast and cheap; the LLM is the slow part**,
 which is exactly why the cascade tries to answer at the smallest tier that works
@@ -668,6 +670,17 @@ is that model, otherwise `bge-base-en-v1.5` (768-d, CLS pooling). `rag-embed`
 also uses `RAH_QUERY_PREFIX`, so its query vector stays in the index space.
 The query code rejects a fallback vector whose dimension differs from
 `EMBEDDING_DIMENSION`, so a mismatch cannot corrupt search.
+
+**TurboQuant+ KV cache.** The chat tiers (`rag-quick`, `rag-default`, `rag-deep`)
+run the [TheTom/llama-cpp-turboquant](https://github.com/TheTom/turboquant_plus)
+llama.cpp fork, built by `setup-rag-llm-backend.sh` in
+`/usr/local/src/llama-cpp-turboquant`. Each chat tier uses `-ctk q8_0 -ctv turbo3`:
+keys stay at 8-bit, values use TurboQuant 3-bit. This cuts the KV cache about
+2.75× (288 → 105 MiB at ctx 8192 on the 3B model) and raises decode speed about
+9% with about +1% perplexity. Compressing the keys to 3 bits or fewer breaks the
+answers (perplexity jumps to 242 or more), so the keys stay at q8_0. `rag-embed`
+stays on the upstream `llama-server` binary. If the fork is missing, the
+installer clones and builds it; first setup takes several extra minutes.
 
 **Low memory footprint by design.** Because llama-swap loads a model only on the
 first request that needs it and unloads it after an idle TTL, at most one LLM is
@@ -801,7 +814,7 @@ All of this lives in `setup-rag-core.sh` and is written once to
 | Script | Description |
 |--------|-------------|
 | `setup-rag-core.sh` | Install core dependencies (Docker, Qdrant, SearXNG) |
-| `setup-rag-llm-backend.sh` | Migrate LLM backend from Ollama to llama-swap + llama.cpp |
+| `setup-rag-llm-backend.sh` | Migrate LLM backend from Ollama to llama-swap + llama.cpp; builds the TurboQuant+ llama-server fork for the chat tiers |
 | `setup-rag-ingest.sh` | Create document ingestion pipeline |
 | `setup-rag-query.sh` | Create query processing pipeline |
 | `setup-rag-agentic-query.sh` | Create the experimental agentic deep-tier variant (`agentic-query.sh`) |
@@ -918,6 +931,7 @@ MIT License - See [LICENSE](LICENSE) for details.
 ## Acknowledgments
 
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) - Local LLM inference (CPU)
+- [TurboQuant+ fork](https://github.com/TheTom/turboquant_plus) - KV cache compression (K q8_0 + V turbo3) for the chat tiers
 - [llama-swap](https://github.com/mostlygeek/llama-swap) - On-demand model hot-swap proxy
 - [Qdrant](https://qdrant.tech/) - Vector database
 - [FastEmbed](https://github.com/qdrant/fastembed) - Fast embeddings
