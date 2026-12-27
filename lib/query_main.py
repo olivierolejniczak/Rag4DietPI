@@ -344,6 +344,35 @@ def _should_stop_escalation(query, chunks, improved, previous_coverage=None):
     return False
 
 
+_WEAK_TAIL_RATIO = 0.75
+
+
+def _drop_weak_tail(chunks):
+    """Drop answer-context chunks far below the best rerank score.
+
+    The cross-encoder ranks the top_k chunks, but a weak tail chunk can still
+    distract the LLM into citing it. Keep chunks whose score is at least
+    _WEAK_TAIL_RATIO times the best score (tail-only: indices stay valid).
+    """
+    if not chunks:
+        return chunks
+    scores = [
+        float(c.get("rerank_score", 0) or 0)
+        for c in chunks if isinstance(c, dict)
+    ]
+    if not scores:
+        return chunks
+    best = max(scores)
+    if best <= 0:
+        return chunks
+    cutoff = best * _WEAK_TAIL_RATIO
+    kept = [
+        c for c in chunks
+        if not isinstance(c, dict) or float(c.get("rerank_score", 0) or 0) >= cutoff
+    ]
+    return kept or chunks[:1]
+
+
 def _print_rag_only(chunks, config):
     """Print retrieved documents without invoking the LLM (--rag-only)."""
     print("\n=== Retrieved Documents ===\n")
@@ -612,6 +641,7 @@ def main(query):
             print(f"[ADAPTIVE] Tier 3 (full): score {retrieval_confidence:.2f}")
 
         print(f"[ADAPTIVE] Answer tier: {tier_used} (score {retrieval_confidence:.2f})")
+        chunks = _drop_weak_tail(chunks)
     
     # Abstention check. Adaptive mode gates on the reranker score, so it uses the
     # low abstention_floor (answer whenever a minimally relevant chunk exists);
@@ -679,6 +709,7 @@ def main(query):
                     seen_ids.add(c.get("id") if isinstance(c, dict) else None)
         if full_chunks:
             full_conf = _gate_score(query, full_chunks, config)
+            full_chunks = _drop_weak_tail(full_chunks)
             full_answer = generate_answer(query, full_chunks, memory_context, gen_cfg)
             if full_answer and not is_non_answer(full_answer):
                 chunks, retrieval_confidence, tier_used, answer = (

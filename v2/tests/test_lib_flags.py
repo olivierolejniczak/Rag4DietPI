@@ -112,6 +112,19 @@ class Flags(unittest.TestCase):
         # No gain + coverage unchanged -> stop.
         self.assertTrue(q._should_stop_escalation(three, partial, False, previous_coverage=2.0 / 3.0))
 
+    def test_weak_tail_drop(self):
+        import query_main as q
+        chunks = [
+            {"text": "a", "rerank_score": 0.39},
+            {"text": "b", "rerank_score": 0.30},
+            {"text": "c", "rerank_score": 0.289},
+        ]
+        self.assertEqual([c["text"] for c in q._drop_weak_tail(chunks)], ["a", "b"])
+        # No rerank scores, or empty input: unchanged.
+        plain = [{"text": "x"}]
+        self.assertIs(q._drop_weak_tail(plain), plain)
+        self.assertEqual(q._drop_weak_tail([]), [])
+
     def test_fallback_embedding_guard_and_prefix(self):
         import llm_helper as l
         class Resp:
