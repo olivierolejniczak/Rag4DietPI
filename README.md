@@ -531,6 +531,49 @@ The practical takeaway: **retrieval is fast and cheap; the LLM is the slow part*
 which is exactly why the cascade tries to answer at the smallest tier that works
 and only escalates when it must.
 
+## Retrieval quality (public benchmarks)
+
+Measured 2026-12-29 on the same CPU-only box, **validation split only**
+(MIRACL-FR 93 queries, MIRACL-EN 253, MultiHop-RAG 690 scored), metric
+nDCG@10, public datasets, no personal data. Each row changes one thing.
+
+| Config | MIRACL-FR | MIRACL-EN | MultiHop-RAG |
+|--------|-----------|-----------|--------------|
+| V2.0 baseline: `bge-base` + SPLADE + RRF | 0.526 | 0.793 | 0.717 |
+| V2.1: `multilingual-e5-large` + SPLADE | 0.681 | 0.810 | 0.715 |
+| **V2.2: V2.1 + French dense weight (`fr=4`)** | **0.768** | 0.807 | 0.714 |
+| V2.2 + `--chunk-size 2000` (long articles) | n/a | n/a | **0.731** |
+
+- **French: +0.242** nDCG@10 over the baseline (95 % CI +0.183 to +0.309). This
+  is the only large gain.
+- English and MultiHop-RAG: no demonstrated difference vs the baseline
+  (EN +0.014, CI −0.0003 to +0.028; MH −0.003, CI −0.014 to +0.007).
+- Larger chunks on long-article corpora: +0.017 on MultiHop-RAG
+  (CI +0.005 to +0.029). Costs more RAM at ingestion (8.3 GiB peak observed).
+- Retrieval-only latency p95 for V2.2 (warm, machine shared): 0.40 s (FR),
+  0.31 s (EN), 0.52 s (MultiHop). Query-process RSS peaks at 2.4 GiB, against
+  1.5 GiB for the baseline.
+- One-shot held-out test (2026-12-15): MIRACL-FR 0.737, MIRACL-EN 0.818,
+  MultiHop-RAG 0.738.
+- **Known weak point: citations.** The share of answers whose citations check
+  out is about 0.48 with the 3B model, well below our 95 % target. Treat
+  cited sources as hints, not proof.
+
+Enable the V2.2 retrieval stack with these `config.env` settings, then
+re-ingest (the embedding model and dimension change):
+
+```
+FASTEMBED_MODEL=intfloat/multilingual-e5-large
+EMBEDDING_DIMENSION=1024
+RAH_QUERY_PREFIX="query: "
+RAH_PASSAGE_PREFIX="passage: "
+RAH_LANG_WEIGHTS=fr=4
+RAH_QUANTIZE=int8
+```
+
+These flags are off by default. The throughput table above was not
+re-measured with this stack.
+
 ## Try it on a public dataset
 
 You don't need private documents to exercise the system. Here's an end-to-end
