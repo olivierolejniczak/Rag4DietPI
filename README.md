@@ -559,8 +559,13 @@ nDCG@10, public datasets, no personal data. Each row changes one thing.
   out is about 0.48 with the 3B model, well below our 95 % target. Treat
   cited sources as hints, not proof.
 
-Enable the V2.2 retrieval stack with these `config.env` settings, then
-re-ingest (the embedding model and dimension change):
+**Where this lives.** These figures come from the V2 harness (`v2/ragathome`, own
+hash-based validation split), not from `benchmark/beir_eval.py`. The V2.2 code
+paths (query/passage prefixes, language weights, int8 quantization) exist only on
+branch `v2/v2.1-multilingual-dense`; this branch (`main`) ignores the settings
+below. To reproduce, check out that branch and run `ragathome.profiles`.
+
+On that branch, set in `config.env`:
 
 ```
 FASTEMBED_MODEL=intfloat/multilingual-e5-large
@@ -571,8 +576,24 @@ RAH_LANG_WEIGHTS=fr=4
 RAH_QUANTIZE=int8
 ```
 
-These flags are off by default. The throughput table above was not
-re-measured with this stack.
+The model and the vector size change (768 to 1024), so an existing collection
+cannot be reused: ingest into a new `COLLECTION_NAME`, or drop the collection
+and clear its `.ingest_tracking` entries first, otherwise unchanged files are
+skipped and the old vectors stay.
+
+For the long-chunk row, `CHUNK_SIZE=2000` alone is not enough, because
+`MAX_CHUNK_SIZE` defaults to 1200. Use all four:
+
+```
+CHUNK_SIZE=2000
+CHUNK_OVERLAP=142
+MIN_CHUNK_SIZE=300
+MAX_CHUNK_SIZE=3000
+```
+
+(`--chunk-size 2000` in the table is the harness option, which derives these.)
+These flags are off by default. The throughput table above was not re-measured
+with this stack.
 
 ## Try it on a public dataset
 
