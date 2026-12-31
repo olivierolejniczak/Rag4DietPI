@@ -754,6 +754,7 @@ def get_embedding_dimension(model_name=None):
         "BAAI/bge-small-en-v1.5": 384,
         "BAAI/bge-base-en-v1.5": 768,
         "BAAI/bge-large-en-v1.5": 1024,
+        "intfloat/multilingual-e5-large": 1024,
     }
     return dimensions.get(model_name, 768)
 EOFPY
