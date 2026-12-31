@@ -88,6 +88,11 @@ def download_multihop_rag(datasets_dir):
     Dataset: https://huggingface.co/datasets/yixuantt/MultiHopRAG
     Requires pyarrow (already a fastembed/qdrant-client transitive dep).
     Converts once and caches; subsequent runs skip the download.
+
+    The dataset ships one `train` split only. All its queries are written to
+    qrels/test.tsv, so `--split test` here scores ALL queries; it is not the
+    hash-based validation/test split of the V2 harness (v2/ragathome), and this
+    script does not chunk documents (one vector per corpus item).
     """
     ds_dir = os.path.join(datasets_dir, "multihop-rag")
     if os.path.isdir(ds_dir) and os.path.exists(os.path.join(ds_dir, "corpus.jsonl")):
