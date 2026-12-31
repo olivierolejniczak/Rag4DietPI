@@ -562,8 +562,10 @@ nDCG@10, public datasets, no personal data. Each row changes one thing.
 **Where this lives.** These figures come from the V2 harness (`v2/ragathome`, own
 hash-based validation split), not from `benchmark/beir_eval.py`. The V2.2 code
 paths (query/passage prefixes, language weights, int8 quantization) exist only on
-branch `v2/v2.1-multilingual-dense`; this branch (`main`) ignores the settings
-below. To reproduce, check out that branch and run `ragathome.profiles`.
+branch `v2/v2.1-multilingual-dense`. On `main`, only those V2.2-specific `RAH_*`
+settings are ignored; the shared `FASTEMBED_MODEL`, `EMBEDDING_DIMENSION` and
+chunk settings are honored. To reproduce, check out that branch and run
+`ragathome.profiles`.
 
 On that branch, set in `config.env`:
 
@@ -577,9 +579,15 @@ RAH_QUANTIZE=int8
 ```
 
 The model and the vector size change (768 to 1024), so an existing collection
-cannot be reused: ingest into a new `COLLECTION_NAME`, or drop the collection
-and clear its `.ingest_tracking` entries first, otherwise unchanged files are
-skipped and the old vectors stay.
+cannot be reused: ingest into a new `COLLECTION_NAME`, or drop the old
+collections and clear the tracking state first. Documents in top-level
+subfolders live in per-folder collections named `<COLLECTION_NAME>__<folder>`,
+so drop those as well as the base collection; hybrid search still queries them.
+Also clear `.ingest_tracking` and the document dedup index
+(`cache/doc_dedup.json`, or set `DOC_DEDUP_ENABLED=false` for the re-ingest).
+Without both, unchanged files are skipped (or deduplicated) against the old
+state and the new collection stays empty. `./ingest.sh --recreate` drops the
+base and per-folder collections and clears both states for you.
 
 For the long-chunk row, `CHUNK_SIZE=2000` alone is not enough, because
 `MAX_CHUNK_SIZE` defaults to 1200. Use all four:
