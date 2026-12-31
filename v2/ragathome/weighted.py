@@ -36,6 +36,9 @@ class WeightedRrf(OneRoute):
             self.langs[lang] = self.langs.get(lang, 0) + 1
             self.config["detected_languages"] = self.langs
             w_dense = LANG_W.get(lang, w_dense)
+            # V2.2-d (opt-in): a language that is neither en nor listed (ca, no...) falls back to this one's weight
+            if lang not in LANG_W and lang != "en" and os.environ.get("RAH_LANG_FALLBACK") in LANG_W:
+                w_dense = LANG_W[os.environ["RAH_LANG_FALLBACK"]]
         timer = self.timer
         with timer.stage("query_embed_dense") if timer else nullcontext():
             dense = self._search._get_dense_embedding(os.environ.get("RAH_QUERY_PREFIX", "") + query)
