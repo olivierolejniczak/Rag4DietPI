@@ -579,6 +579,26 @@ nDCG@10, public datasets, no personal data. Each row changes one thing.
   out is about 0.48 with the 3B model, well below our 95 % target. Treat
   cited sources as hints, not proof.
 
+**Measurement noise.** Qdrant's server-side RRF is not deterministic: replaying the
+same English validation run six times gave nDCG@10 between 0.802 and 0.810 and
+identical rankings for only 50 to 66 of 253 queries. The client-side weighted RRF
+used for V2.2 is deterministic. Differences of about 0.005 against the
+server-side baseline (English and MultiHop-RAG rows above) are therefore within
+noise; only the French gain is clearly above it.
+
+**Optional reranker (off by default).** Reranking the top results with
+`BAAI/bge-reranker-v2-m3` (MIT, ONNX int8) improved nDCG@10 on the validation
+split, at a latency cost on this CPU:
+
+| Top-N reranked | MIRACL-FR | MIRACL-EN | Added latency (p50) |
+|----------------|-----------|-----------|---------------------|
+| none (V2.2) | 0.768 | 0.807 | 0 |
+| 5 | 0.783 (not significant) | 0.843 | 1.7 s |
+| 10 | 0.804 | 0.847 | 4 s |
+| 20 | 0.817 | 0.865 | 8.5 s |
+
+Not tested with the reranker: MultiHop-RAG and answer citations.
+
 Enable the V2.2 retrieval stack with these `config.env` settings, then
 re-ingest (the embedding model and dimension change):
 
