@@ -560,10 +560,17 @@ nDCG@10, public datasets, no personal data. Each row changes one thing.
   cited sources as hints, not proof.
 
 **Where this lives.** These figures come from the V2 harness (`v2/ragathome`, own
-hash-based validation split), not from `benchmark/beir_eval.py`. The V2.2 code
-paths (query/passage prefixes, language weights, int8 quantization) exist only on
-branch `v2/v2.1-multilingual-dense`; this branch (`main`) ignores the settings
-below. To reproduce, check out that branch and run `ragathome.profiles`.
+hash-based validation split), not from `benchmark/beir_eval.py` (its MultiHop-RAG
+loader uses the `train` parquet files and writes them to `qrels/test.tsv`, so it
+does not reproduce the validation split, and it has no `--chunk-size`: it embeds
+each corpus item as one vector). The V2.2-specific code paths exist only on branch
+`v2/v2.1-multilingual-dense`: query/passage prefixes (`RAH_QUERY_PREFIX`,
+`RAH_PASSAGE_PREFIX`), language weights (`RAH_LANG_WEIGHTS`) and int8 quantization
+(`RAH_QUANTIZE`). `main` ignores those four. It does honor the shared model,
+dimension and chunk settings (`FASTEMBED_MODEL`, `EMBEDDING_DIMENSION`,
+`CHUNK_*`, `MIN_CHUNK_SIZE`, `MAX_CHUNK_SIZE`), but without the prefixes the
+e5 model does not give the reported figures. To reproduce, check out the V2
+branch and run `ragathome.profiles`.
 
 On that branch, set in `config.env`:
 
@@ -577,9 +584,14 @@ RAH_QUANTIZE=int8
 ```
 
 The model and the vector size change (768 to 1024), so an existing collection
-cannot be reused: ingest into a new `COLLECTION_NAME`, or drop the collection
-and clear its `.ingest_tracking` entries first, otherwise unchanged files are
-skipped and the old vectors stay.
+cannot be reused. Documents in top-level subfolders go to per-folder collections
+named `<COLLECTION_NAME>__<folder>`. Easiest: ingest into a new `COLLECTION_NAME`
+and give it a clean state, i.e. an empty `.ingest_tracking` and an empty
+document-dedup index (`cache/doc_dedup.json`, or set `DOC_DEDUP_ENABLED=false`
+for the re-ingest). Otherwise unchanged or duplicate files are skipped and the
+new collection stays empty. If you rebuild in place instead, drop the base
+collection and every `<COLLECTION_NAME>__*` collection first, and clear both
+state files.
 
 For the long-chunk row, `CHUNK_SIZE=2000` alone is not enough, because
 `MAX_CHUNK_SIZE` defaults to 1200. Use all four:
