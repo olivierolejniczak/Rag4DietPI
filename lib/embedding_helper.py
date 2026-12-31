@@ -69,9 +69,30 @@ def get_embedding_dimension(model_name=None):
     if model_name is None:
         model_name = os.environ.get("FASTEMBED_MODEL", "BAAI/bge-base-en-v1.5")
     
+    # Known dimensions for common models (used when FastEmbed is not installed)
     dimensions = {
         "BAAI/bge-small-en-v1.5": 384,
         "BAAI/bge-base-en-v1.5": 768,
         "BAAI/bge-large-en-v1.5": 1024,
+        "intfloat/multilingual-e5-small": 384,
+        "intfloat/multilingual-e5-base": 768,
+        "intfloat/multilingual-e5-large": 1024,
     }
-    return dimensions.get(model_name, 768)
+    if model_name in dimensions:
+        return dimensions[model_name]
+    
+    # Ask FastEmbed for the model's own dimension so any configured
+    # FASTEMBED_MODEL resolves to its real vector size.
+    try:
+        from fastembed import TextEmbedding
+        for model in TextEmbedding.list_supported_models():
+            if model.get("model") == model_name and model.get("dim"):
+                return int(model["dim"])
+    except Exception:
+        pass
+    
+    # Last resort: explicit env value, then the historical 768 default
+    try:
+        return int(os.environ.get("EMBEDDING_DIMENSION", ""))
+    except (TypeError, ValueError):
+        return 768

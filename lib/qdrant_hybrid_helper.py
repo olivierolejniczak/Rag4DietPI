@@ -15,13 +15,20 @@ from qdrant_client_helper import get_client, is_client_available, get_client_mod
 
 def _get_hybrid_config():
     """Get hybrid search configuration"""
+    dimension = os.environ.get("EMBEDDING_DIMENSION", "").strip()
+    if not dimension:
+        try:
+            from embedding_helper import get_embedding_dimension
+            dimension = str(get_embedding_dimension())
+        except Exception:
+            dimension = "768"
     return {
         "host": os.environ.get("QDRANT_HOST", "http://localhost:6333"),
         "collection": os.environ.get("COLLECTION_NAME", "documents"),
         "dense_name": os.environ.get("DENSE_VECTOR_NAME", "dense"),
         "sparse_name": os.environ.get("SPARSE_VECTOR_NAME", "sparse"),
         "sparse_enabled": os.environ.get("SPARSE_EMBED_ENABLED", "true").lower() == "true",
-        "dimension": int(os.environ.get("EMBEDDING_DIMENSION", "768")),
+        "dimension": int(dimension),
         "batch_size": int(os.environ.get("QDRANT_BATCH_SIZE", "100")),
     }
 
