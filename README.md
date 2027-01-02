@@ -559,6 +559,13 @@ nDCG@10, public datasets, no personal data. Each row changes one thing.
   out is about 0.48 with the 3B model, well below our 95 % target. Treat
   cited sources as hints, not proof.
 
+**Measurement noise.** Qdrant's server-side RRF is not deterministic: replaying the
+same English validation run six times gave nDCG@10 between 0.802 and 0.810 and
+identical rankings for only 50 to 66 of 253 queries. The client-side weighted RRF
+used for V2.2 is deterministic. Differences of about 0.005 against the
+server-side baseline (the English and MultiHop-RAG columns above) are therefore
+within noise; only the French gain is clearly above it.
+
 **Where this lives.** These figures come from the V2 harness (`v2/ragathome`, own
 hash-based validation split), not from `benchmark/beir_eval.py` (its MultiHop-RAG
 loader uses the `train` parquet files and writes them to `qrels/test.tsv`, so it
